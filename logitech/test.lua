@@ -216,6 +216,17 @@ local function profile_management_tests(h, report)
   h:assert_eq(release[2].data[6], 0x00, "leaving host mode releases RGB software control")
   h:assert_eq(release[3].data[5], 0x03, "leaving host mode returns to the onboard profile")
 
+  local closing = h:open({ pid = 0xc547, key = "1", reads = managed_reads })
+  h:assert(closing:initialize(), "profile-managed keyboard initializes for close")
+  closing:clear()
+  closing:queue_read(report(0x11, 0x01, 0x01, 0x7a, { 1 }))
+  closing:queue_read(report(0x11, 0x01, 0x01, 0x5a, { 1, 0, 0 }))
+  closing:queue_read(report(0x11, 0x01, 0x02, 0x6a, { 3, 0, 1 }))
+  closing:close()
+  local closed = closing:writes()
+  h:assert_eq(closed[#closed - 1].data[6], 0x00, "closing releases RGB software control")
+  h:assert_eq(closed[#closed].data[5], 0x03, "closing returns the keyboard to its onboard profile")
+
   -- In onboard mode an effect is stored in the active profile instead.
   local cycle_profile = PM.parse_profile(FACTORY_PROFILE, 1)
   local cycle_params = { 0, 255, 0, 0, 0, 0, 0x27, 0x10, 100, 0 }

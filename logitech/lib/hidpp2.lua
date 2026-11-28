@@ -911,6 +911,16 @@ local function describe_device(dev)
   return result
 end
 
+local function release_on_close(dev)
+  if not dev.lighting or dev.lighting.host == false then return end
+  -- Host-owned LEDs stay dark without a host, e.g. at the login screen.
+  if profile_managed(dev) then
+    pcall(lighting.release_rgb_control, dev)
+  elseif dev.lighting.wire ~= "color_led" and dev.hidpp.features[RGB_EFFECTS] then
+    pcall(feature, dev, RGB_EFFECTS, 0x50, bytes(1, 0, 0))
+  end
+end
+
 callbacks = {
   event_source = function(event)
     local report = event.report
@@ -1372,7 +1382,8 @@ callbacks = {
     if dev.lighting and dev.lighting.sleeping then return end
     write_rgb_zone(dev, zone_id, colors)
   end,
-  close = function(_dev) end,
+  close = release_on_close,
+  close_child = release_on_close,
 }
 
 return callbacks
