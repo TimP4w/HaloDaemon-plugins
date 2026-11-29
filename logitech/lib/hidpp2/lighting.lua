@@ -381,7 +381,9 @@ end
 
 local CLAIM_SETTLE_MS = 2000
 local OWN_CLUSTERS_AND_POWER = 0x03
-local NOTIFY_IDLE, NOTIFY_ACTIVITY = 0x04, 0x02
+-- Rewriting the subscription makes the firmware report activity at once, so
+-- both events are subscribed with the claim and never changed on idle.
+local NOTIFY_IDLE_AND_ACTIVITY = 0x06
 local POWER_FULL, POWER_OFF = 0x01, 0x03
 
 local function profile_managed(dev)
@@ -418,7 +420,7 @@ local function restore_rgb_control(dev)
     -- Host mode holds until released or changed by the firmware (reported by
     -- a PROFILE_MANAGEMENT event), so it is only re-sent after that.
     if not dev.lighting.host then enter_host_mode(dev) end
-    retry(feature, dev, RGB_EFFECTS, 0x50, bytes(1, OWN_CLUSTERS_AND_POWER, NOTIFY_IDLE))
+    retry(feature, dev, RGB_EFFECTS, 0x50, bytes(1, OWN_CLUSTERS_AND_POWER, NOTIFY_IDLE_AND_ACTIVITY))
     dev.lighting.claimed_at = halod.monotonic_ms()
     dev.lighting.host = true
     -- The firmware may have parked the LEDs in power save before the claim.
@@ -457,7 +459,6 @@ local function sleep_lighting(dev)
   if halod.monotonic_ms() - dev.lighting.claimed_at < CLAIM_SETTLE_MS then return end
   dev.lighting.sleeping = true
   feature(dev, RGB_EFFECTS, 0x80, bytes(1, POWER_OFF))
-  feature(dev, RGB_EFFECTS, 0x50, bytes(1, OWN_CLUSTERS_AND_POWER, NOTIFY_ACTIVITY))
 end
 
 return {
