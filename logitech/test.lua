@@ -165,7 +165,7 @@ local function profile_management_tests(h, report)
     report(0x11, 0x01, 0x01, 0x0a, { 0, 0, 0, 1 }),
     report(0x11, 0x01, 0x01, 0x0a, { 0, 1, 0, 0x15 }),
     report(0x11, 0x01, 0x02, 0x6a, { 0, 0, 1 }),
-    report(0x11, 0x01, 0x01, 0x5a, { 1, 3, 4 }),
+    report(0x11, 0x01, 0x01, 0x5a, { 1, 3, 6 }),
     report(0x11, 0x01, 0x01, 0x8a, {}),
     report(0x11, 0x01, 0x01, 0x7a, { 0, 0, 0, 0, 60, 0x01, 0x2c }),
     report(0x11, 0x01, 0x01, 0x7a, { 1 }),
@@ -181,7 +181,7 @@ local function profile_management_tests(h, report)
   h:assert_eq(claim_mode.data[5], 0x05, "claim selects host mode")
   h:assert_eq(claim_control.data[4], 0x5a, "claim then takes RGB software control")
   h:assert_eq(claim_control.data[6], 0x03, "claim owns clusters and power modes")
-  h:assert_eq(claim_control.data[7], 0x04, "claim subscribes to the idle timeout")
+  h:assert_eq(claim_control.data[7], 0x06, "claim subscribes to idle and activity")
   h:assert_eq({ managed_init[claim_at + 2].data[4], managed_init[claim_at + 2].data[6] }, { 0x8a, 0x01 },
     "claim restores full RGB power")
   h:assert_eq(timers.data[8], 0x01, "idle timeout is moved to the firmware's sleep timeout")
@@ -215,6 +215,17 @@ local function profile_management_tests(h, report)
     "leaving host mode restores the firmware's idle timeout")
   h:assert_eq(release[2].data[6], 0x00, "leaving host mode releases RGB software control")
   h:assert_eq(release[3].data[5], 0x03, "leaving host mode returns to the onboard profile")
+
+  local closing = h:open({ pid = 0xc547, key = "1", reads = managed_reads })
+  h:assert(closing:initialize(), "profile-managed keyboard initializes for close")
+  closing:clear()
+  closing:queue_read(report(0x11, 0x01, 0x01, 0x7a, { 1 }))
+  closing:queue_read(report(0x11, 0x01, 0x01, 0x5a, { 1, 0, 0 }))
+  closing:queue_read(report(0x11, 0x01, 0x02, 0x6a, { 3, 0, 1 }))
+  closing:close()
+  local closed = closing:writes()
+  h:assert_eq(closed[#closed - 1].data[6], 0x00, "closing releases RGB software control")
+  h:assert_eq(closed[#closed].data[5], 0x03, "closing returns the keyboard to its onboard profile")
 
   -- In onboard mode an effect is stored in the active profile instead.
   local cycle_profile = PM.parse_profile(FACTORY_PROFILE, 1)
@@ -283,7 +294,7 @@ local function profile_management_tests(h, report)
   local signature_data = PM.serialize_profile(signature_profile)
   managed:clear()
   managed:queue_read(report(0x11, 0x01, 0x02, 0x6a, { 0, 0, 1 }))
-  managed:queue_read(report(0x11, 0x01, 0x01, 0x5a, { 1, 3, 4 }))
+  managed:queue_read(report(0x11, 0x01, 0x01, 0x5a, { 1, 3, 6 }))
   managed:queue_read(report(0x11, 0x01, 0x01, 0x8a, {}))
   managed:queue_read(report(0x11, 0x01, 0x01, 0x7a, { 0, 0, 0, 0, 60, 0x01, 0x2c }))
   managed:queue_read(report(0x11, 0x01, 0x01, 0x7a, { 1 }))
@@ -312,14 +323,14 @@ local function profile_management_tests(h, report)
 
   managed:clear()
   managed:queue_read(report(0x11, 0x01, 0x02, 0x6a, { 0, 0, 1 }))
-  managed:queue_read(report(0x11, 0x01, 0x01, 0x5a, { 1, 3, 4 }))
+  managed:queue_read(report(0x11, 0x01, 0x01, 0x5a, { 1, 3, 6 }))
   managed:queue_read(report(0x11, 0x01, 0x01, 0x8a, {}))
   managed:queue_read(report(0x11, 0x01, 0x01, 0x7a, { 0, 0, 0, 0, 60, 0x01, 0x2c }))
   managed:queue_read(report(0x11, 0x01, 0x01, 0x7a, { 1 }))
   managed:set_boolean("host_mode", true)
   h:assert_eq(#managed:writes(), 5, "host mode after the signature claims the LEDs and plays nothing")
   managed:clear()
-  managed:queue_read(report(0x11, 0x01, 0x01, 0x5a, { 1, 3, 4 }))
+  managed:queue_read(report(0x11, 0x01, 0x01, 0x5a, { 1, 3, 6 }))
   managed:queue_read(report(0x11, 0x01, 0x01, 0x8a, {}))
   managed:queue_read(report(0x11, 0x01, 0x01, 0x1a, {}))
   managed:apply({ mode = "native_effect", id = "color_cycle", params = {} })
@@ -496,7 +507,39 @@ local function profile_management_tests(h, report)
   h:assert_eq(#gshift_released[1].released, 2, "releasing the G-shift layer releases the layer key too")
 end
 
+local function lighting_power_tests(h)
+  local sent, now = {}, 0
+  halod.monotonic_ms = function() return now end
+  local function feature(_, code, func, params)
+    sent[#sent + 1] = { code = code, func = func, params = { (params or ""):byte(1, -1) } }
+    if code == 0x8071 and func == 0x70 then return string.char(0, 0, 0, 0, 60, 0x01, 0x2c) end
+    return ""
+  end
+  local lighting = halod.require("lib.hidpp2.lighting")({ bytes = string.char, feature = feature,
+    retry = function(fn, ...) return fn(...) end, rgb_effects = 0x8071, profile_management = 0x8101,
+    pm = { HOST_MODE = 5, set_mode = function() end } })
+  local dev = { hidpp = { devnum = 1, features = { [0x8071] = 9, [0x8101] = 0x0f } },
+    lighting = { host = true } }
+  local function event(active)
+    return string.char(0x11, 1, 9, 0x10, active, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+  end
+
+  lighting.restore_rgb_control(dev)
+  h:assert_eq(sent[1], { code = 0x8071, func = 0x50, params = { 1, 3, 6 } },
+    "the claim subscribes to idle and activity together")
+  h:assert_eq(lighting.user_activity_report(dev, event(0)), false, "the G915 X idle report is recognised")
+  h:assert_eq(lighting.user_activity_report(dev, event(1)), true, "the G915 X activity report is recognised")
+
+  now = 2000
+  sent = {}
+  lighting.sleep_lighting(dev)
+  h:assert_eq(sent, { { code = 0x8071, func = 0x80, params = { 1, 3 } } },
+    "idle only sets power mode off: rewriting the subscription makes the firmware report activity at once")
+  h:assert(dev.lighting.sleeping, "idle leaves the LEDs waiting for activity")
+end
+
 return function(h)
+  lighting_power_tests(h)
   local function report(report_id, devnum, sub, address, data)
     local out = { report_id, devnum, sub, address }
     for _, b in ipairs(data or {}) do out[#out + 1] = b end
