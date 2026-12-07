@@ -733,6 +733,67 @@ local function receiver_pairing_tests(h)
   h:assert_eq(#callbacks.pairing_status(silent).slots, 1, "an unanswered unpair keeps the child listed")
 end
 
+local function wire_frame(report_id, devnum, sub, address, data)
+  local out = { report_id, devnum, sub, address }
+  for _, b in ipairs(data or {}) do out[#out + 1] = b end
+  while #out < (report_id == 0x10 and 7 or 20) do out[#out + 1] = 0 end
+  return string.char(table.unpack(out))
+end
+
+local function fake_transport(replies)
+  local transport = { written = {}, deferred = {}, replies = replies or {} }
+  function transport.write(self, data) self.written[#self.written + 1] = { data:byte(1, -1) } end
+  function transport.has_companion() return false end
+  function transport.read_any(self, size) return (table.remove(self.replies, 1) or ""):sub(1, size) end
+  function transport.defer_event(self, report) self.deferred[#self.deferred + 1] = report end
+  return transport
+end
+
+local function discovery_tests(h, report)
+  local callbacks = halod.require("lib.hidpp2")(halod.require("lib.hidpp1"))
+
+  local versioned = { match = { pid = 0xc352 }, transport = fake_transport({
+    wire_frame(0x10, 0xff, 0x00, 0x0a, { 2 }),
+    wire_frame(0x11, 0xff, 0x02, 0x0a, { 1 }),
+    wire_frame(0x11, 0xff, 0x02, 0x1a, { 0x1d, 0x4b, 0x20, 3 }),
+  }) }
+  h:assert(callbacks.initialize(versioned).ok, "a versioned feature table initializes")
+  h:assert_eq({ versioned.hidpp.versions[0x1d4b], versioned.hidpp.flags[0x1d4b] }, { 3, 0x20 },
+    "the walk keeps each feature's version and flags")
+
+  local dropped = h:open({ pid = 0xc352, reads = {
+    report(0x10, 0xff, 0x00, 0x0a, { 2 }),
+    report(0x11, 0xff, 0x02, 0x0a, { 1 }),
+    {}, {}, {}, {},
+    report(0x11, 0xff, 0x02, 0x1a, { 0x1d, 0x4b }),
+  } })
+  local dropped_ok, dropped_init = pcall(function() return dropped:initialize() end)
+  h:assert(dropped_ok and dropped_init, "a walk with one dropped entry initializes")
+  local dropped_writes = dropped:writes()
+  h:assert_eq(#dropped_writes, 4, "a dropped entry costs one repeated request, not a new walk")
+  h:assert_eq({ dropped_writes[3].data[4], dropped_writes[3].data[5], dropped_writes[4].data[4],
+    dropped_writes[4].data[5] }, { 0x1a, 1, 0x1a, 1 }, "the repeat asks for the same entry")
+
+  local late = h:open({ pid = 0xc352, reads = {
+    report(0x10, 0xff, 0x00, 0x0a, { 2 }),
+    report(0x11, 0xff, 0x02, 0x0a, { 2 }),
+    {}, {}, {}, {},
+    report(0x11, 0xff, 0x02, 0x1a, { 0x10, 0x00 }),
+    report(0x11, 0xff, 0x02, 0x1a, { 0x10, 0x00 }),
+    report(0x11, 0xff, 0x02, 0x1a, { 0x1d, 0x4b }),
+  } })
+  h:assert(late:initialize(), "a walk with a late duplicate reply initializes")
+  local _, late_connection = pcall(function() return late:connection_status().connection_type end)
+  h:assert_eq(late_connection, "wired",
+    "a late reply for an earlier entry is not taken as the next entry")
+
+  local wide = string.char(0x12, 0x01, 0x05, 0x00) .. string.rep("\x5a", 60)
+  local wide_rx = { match = { pid = 0xc52b }, receiver = { name = "Logitech Unifying Receiver", max_slots = 6 },
+    transport = fake_transport({ wide, wire_frame(0x10, 0xff, 0x80, 0xb2, {}) }) }
+  callbacks.start_pairing(wide_rx, 30)
+  h:assert_eq(#wide_rx.transport.deferred[1], 64, "a 64-byte report read during a request is deferred whole")
+end
+
 return function(h)
   lighting_power_tests(h)
   receiver_pairing_tests(h)
@@ -743,6 +804,7 @@ return function(h)
     return out
   end
   feature_decode_tests(h, report)
+  discovery_tests(h, report)
 
   local dev = h:open({ reads = {
     report(0x10, 0xff, 0x00, 0x0a, { 2 }),             -- ROOT -> FEATURE_SET index

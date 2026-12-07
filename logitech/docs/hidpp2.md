@@ -48,14 +48,16 @@ Resolving ADJUSTABLE_DPI (`0x2201`) on device `0x01`: send `10 01 00 01 22 01 00
 
 ### FEATURE_SET (`0x0001`) - full enumeration
 
-`Hidpp20::enumerate` resolves FEATURE_SET via ROOT, reads its count, then loops `getFeatureId` for each index, building the whole `code → index` map at discovery.
+`enumerate_features` resolves FEATURE_SET via ROOT, reads its count, then calls `getFeatureId` for each index, building the whole `code → index` map at discovery. Each feature's flags and version are kept in `dev.hidpp.flags[code]` and `dev.hidpp.versions[code]`; `feature_version_at_least(dev, code, version)` gates a function that a later feature version added.
+
+Each entry is asked up to four times while unanswered; an error reply is final. The reply carries no echo of the index it answers, so a late reply to an earlier entry has the same header as the next request. Feature codes are unique in a table, so a reply naming a code already recorded at another index is such a late reply and is passed over.
 
 A receiver answers for a sleeping slot with a zeroed record rather than an error, and it can serve the ROOT index from its pairing cache while the device itself is unreachable — so the zeros surface at the count or at the ids instead. Every device that answers ROOT reports FEATURE_SET itself in the table, so an enumeration that yields no feature means the device is asleep and the whole discovery is rejected.
 
 | Function | Bytes sent | Params | Notes |
 |----------|-----------|--------|-------|
 | getCount (`0x00`) | `11 dd fi 01 ··` | none | reply byte 0 = feature count |
-| getFeatureId (`0x10`) | `11 dd fi 11 <index> ··` | table index | reply bytes 0..2 = feature code (BE) |
+| getFeatureId (`0x10`) | `11 dd fi 11 <index> ··` | table index | reply bytes 0–1 = feature code (BE), byte 2 = feature flags, byte 3 = feature version |
 
 ### Feature codes (`v2/mod.rs`)
 

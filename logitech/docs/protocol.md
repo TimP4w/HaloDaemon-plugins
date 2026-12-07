@@ -60,7 +60,7 @@ The LIGHTSPEED headsets and speakers expose an interface that declares no short 
 
 ### Requests and replies
 
-`request(dev, devnum, feature_index, func, args)` builds the frame with software ID `0x0A` and sends it; `dispatch` then reads `read_any(20)` until a report arrives with the same device number, sub-ID and address byte (and, for receiver register reads of `0x2B5` and `0x0F1`, the same selector byte). Every other report it reads goes back to the event path with `defer_event`, so notifications that arrive during a request reach `event` afterwards. One request is in flight at a time; the Lua worker is single-threaded.
+`request(dev, devnum, feature_index, func, args)` builds the frame with software ID `0x0A` and sends it; `dispatch` then reads `read_any(64)` until a report arrives with the same device number, sub-ID and address byte (and, for receiver register reads of `0x2B5` and `0x0F1`, the same selector byte; a FEATURE_SET walk entry passes a predicate instead, see [HID++ 2.0](hidpp2.md)). Reads take up to 64 bytes, the widest Logitech input report, so a 64-byte report is never cut. Every other report it reads goes back to the event path with `defer_event`, so notifications that arrive during a request reach `event` afterwards. One request is in flight at a time; the Lua worker is single-threaded.
 
 A request waits under two bounds at once:
 
@@ -69,7 +69,7 @@ A request waits under two bounds at once:
 | normal | 1 s | 4 in a row | every request |
 | patient | 4 s | 100 in a row | PROFILE_MANAGEMENT (`0x8101`) calls, which wait out flash writes and profile reloads |
 
-Neither bound works alone on a receiver: it relays every paired device's notifications onto the same handle, so an active sibling keeps the line busy while a waking device outlasts a short run of empty windows. A request that exhausts its budget fails as unanswered; `retry` makes up to three attempts at an unanswered or asleep request, and a late reply to an earlier attempt satisfies the repeat because it carries the same header.
+Neither bound works alone on a receiver: it relays every paired device's notifications onto the same handle, so an active sibling keeps the line busy while a waking device outlasts a short run of empty windows. A request that exhausts its budget fails as unanswered; `retry` makes up to three attempts at an unanswered or asleep request, and a late reply to an earlier attempt satisfies the repeat because it carries the same header. The feature walk repeats each FEATURE_SET entry on its own (up to four attempts, only while unanswered; an error reply is final), so one lost report costs one repeated request instead of a new walk.
 
 ---
 

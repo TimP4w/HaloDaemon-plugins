@@ -142,12 +142,20 @@ local function retry(fn, ...)
   error(last_error, 0)
 end
 
+local MAX_REPORT_BYTES = 64
+
+local function selected(reply, selector)
+  if selector == nil then return true end
+  if type(selector) == "function" then return selector(reply) end
+  return reply:byte(5) == selector
+end
+
 local function dispatch(dev, devnum, sub, address, selector, patient)
   local deadline = halod.monotonic_ms() + (patient and PATIENT_BUDGET_MS or DISPATCH_BUDGET_MS)
   local max_empty = patient and PATIENT_EMPTY_WINDOWS or MAX_EMPTY_WINDOWS
   local empties = 0
   while halod.monotonic_ms() < deadline do
-    local reply = dev.transport:read_any(20)
+    local reply = dev.transport:read_any(MAX_REPORT_BYTES)
     if #reply < 4 then
       empties = empties + 1
       if empties >= max_empty then break end
@@ -159,8 +167,7 @@ local function dispatch(dev, devnum, sub, address, selector, patient)
       elseif rsub == 0x8f or rsub == 0xff then
         if reply:byte(4) == sub and reply:byte(5) == address then error_response(reply) end
         dev.transport:defer_event(reply)
-      elseif rsub == sub and reply:byte(4) == address
-          and (selector == nil or reply:byte(5) == selector) then
+      elseif rsub == sub and reply:byte(4) == address and selected(reply, selector) then
         return reply:sub(5)
       else
         dev.transport:defer_event(reply)
@@ -170,25 +177,25 @@ local function dispatch(dev, devnum, sub, address, selector, patient)
   error(UNANSWERED)
 end
 
-local function request(dev, devnum, feature_index, func, args, patient)
+local function request(dev, devnum, feature_index, func, args, patient, accept)
   args = args or ""
   local long = dev.long_only or feature_index ~= 0 or #args > 3
   local address = func | SW_ID
   if long then
     send(dev, packet(devnum, feature_index, address, args, true))
-    return dispatch(dev, devnum, feature_index, address, nil, patient)
+    return dispatch(dev, devnum, feature_index, address, accept, patient)
   end
   -- A device without a short report refuses the write on most hosts; a host
   -- that accepts it silently leaves the request unanswered, so it is repeated
   -- as a long one before giving up.
   if pcall(send, dev, packet(devnum, feature_index, address, args, false)) then
-    local ok, reply = pcall(dispatch, dev, devnum, feature_index, address, nil, patient)
+    local ok, reply = pcall(dispatch, dev, devnum, feature_index, address, accept, patient)
     if ok then return reply end
     if not unanswered(reply) then error(reply, 0) end
   end
   dev.long_only = true
   send(dev, packet(devnum, feature_index, address, args, true))
-  return dispatch(dev, devnum, feature_index, address, nil, patient)
+  return dispatch(dev, devnum, feature_index, address, accept, patient)
 end
 
 -- HID++ 1.0 receiver register read.  Register 0x2B5 is selected with sub-id
@@ -243,6 +250,21 @@ local function ping(dev, devnum)
   if (reply:byte(1) or 0) == 0 or reply:byte(3) ~= PING_DATA then error(ASLEEP) end
 end
 
+local FEATURE_ENTRY_ATTEMPTS = 4
+
+local function feature_entry(dev, devnum, fs, entry, features)
+  local function answers_entry(reply)
+    local code = ((reply:byte(5) or 0) << 8) | (reply:byte(6) or 0)
+    return code == 0 or features[code] == nil or features[code] == entry
+  end
+  for _ = 1, FEATURE_ENTRY_ATTEMPTS - 1 do
+    local ok, reply = pcall(request, dev, devnum, fs, 0x10, bytes(entry), false, answers_entry)
+    if ok then return reply end
+    if not unanswered(reply) then error(reply, 0) end
+  end
+  return request(dev, devnum, fs, 0x10, bytes(entry), false, answers_entry)
+end
+
 local function enumerate_features(dev, devnum)
   -- A sleeping receiver slot can get ROOT and parts of the walk answered
   -- from the receiver's cache instead of the device, which would register a
@@ -256,20 +278,29 @@ local function enumerate_features(dev, devnum)
   if not fs then error(ASLEEP) end
   local count = request(dev, devnum, fs, 0x00):byte(1) or 0
   local features = { [0] = 0, [FEATURE_SET] = fs }
+  local versions, flags = {}, {}
   local discovered = 0
   for i = 1, count do
-    local reply = request(dev, devnum, fs, 0x10, bytes(i))
+    local reply = feature_entry(dev, devnum, fs, i, features)
     local high, low = reply:byte(1), reply:byte(2)
     if high and low then
       local code = (high << 8) | low
-      if code ~= 0 then features[code] = i; discovered = discovered + 1 end
+      if code ~= 0 then
+        features[code], flags[code], versions[code] = i, reply:byte(3) or 0, reply:byte(4) or 0
+        discovered = discovered + 1
+      end
     end
   end
   -- ROOT can be answered from the receiver's pairing cache while the slot
   -- itself is still unreachable, so the zeroed record moves to the count or
   -- the ids. A device that enumerates nothing is asleep, not featureless.
   if discovered == 0 then error(ASLEEP) end
-  return features
+  return { features = features, versions = versions, flags = flags }
+end
+
+local function feature_version_at_least(dev, code, version)
+  local versions = dev.hidpp and dev.hidpp.versions
+  return versions ~= nil and versions[code] ~= nil and versions[code] >= version
 end
 
 local function read_name(dev, devnum, features)
@@ -694,8 +725,9 @@ local function describe_device(dev)
   local devnum = tonumber(dev.match.key) or dev.match.index or DIRECT
   -- A cold direct device can take longer than one transport window to
   -- answer its first ROOT request.
-  local features = retry(enumerate_features, dev, devnum)
-  dev.hidpp = { devnum = devnum, features = features }
+  local walk = retry(enumerate_features, dev, devnum)
+  local features = walk.features
+  dev.hidpp = { devnum = devnum, features = features, versions = walk.versions, flags = walk.flags }
   local profile = device_profile(dev)
   dev.profile = profile
   local layout
