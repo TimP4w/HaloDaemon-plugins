@@ -232,6 +232,12 @@ Each device needs `vendor`, `model`, and exactly one nested `match` entry.
 Use `hid: { any: true }` only when matching every HID device is intentional.
 Do not combine `any: true` with VID/PID fields.
 
+A `hid` match without `pid`/`pids` matches every product of that `vid`,
+narrowed by `usage_page`/`usage` when given. A node whose OS reports a zero
+usage page or usage passes that filter. Devices are tried in declaration order
+and the first matching entry wins, so list specific product IDs before a
+vendor-wide entry. Catalog recommendations use only entries with product IDs.
+
 SMBus `bus` is `chipset` or `gpu`. `probe` is `quick`, `read_byte`, or `none`.
 A GPU match also needs at least one `pci_match` entry.
 
@@ -273,6 +279,9 @@ the plugin declares.
 package only when the major version matches its own and the minor version is
 not newer. Publication keeps the newest version of each package for every
 `api` value it has used, so an older HaloDaemon still finds a compatible build.
+
+The current host API is `1.1`. Features marked "API 1.1" in the
+[Lua API reference](lua-api.md) need `api: "1.1"`.
 
 Raise the minor version when the package starts using a host feature added in
 that minor release. A major version changes only when HaloDaemon breaks the Lua
@@ -339,7 +348,8 @@ transports:
 `report_size: 0` means raw writes with no padding. A companion is a second HID
 collection on the same physical device. `udev_vendor_wide: true` makes the
 generated Linux udev rules grant every hidraw node of each declared HID vendor
-ID, not only the listed product IDs; device matching is unchanged.
+ID, not only the listed product IDs, over USB and over Bluetooth (matched by the
+kernel HID device name `0005:<VID>:*`); device matching is unchanged.
 
 ### USB
 
