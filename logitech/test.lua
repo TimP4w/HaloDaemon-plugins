@@ -683,12 +683,24 @@ local function receiver_pairing_tests(h)
   local seed_write = seeded.transport.written[#seeded.transport.written]
   h:assert_eq(seed_write, { 0x10, 0xff, 0x80, 0x02, 0x02, 0, 0 },
     "initialization asks the receiver to announce every paired slot")
-  for _, report in ipairs(seeded.transport.deferred) do event(seeded, report) end
+  h:assert_eq(#seeded.transport.deferred, 0, "initialization consumes the announcements it asked for")
   seeded.pairing_children = { MOUSE, { index = 2, id = "logitech-87654321", name = "Logitech K270" } }
   local seeded_slots = callbacks.pairing_status(seeded).slots
   h:assert_eq({ seeded_slots[1].connected, seeded_slots[2].connected }, { true, false },
     "a slot is connected only while its last announcement has the link established")
   event(seeded, connection(1, 0x42))
+  local OTHER = frame(0x11, 0x01, 0x05, 0x00, {})
+  local unacknowledged = receiver({
+    frame(0x10, 0xff, 0x81, 0x00, { 0, 0x09, 0 }),
+    frame(0x10, 0xff, 0x8f, 0x83, { 0xb5, 0x02 }),
+    connection(3, 0x02),
+    OTHER,
+    connection(4, 0x42),
+  })
+  h:assert(callbacks.initialize(unacknowledged).ok, "a receiver that never acknowledges the announcement initializes")
+  h:assert_eq({ unacknowledged.slot_online[3], unacknowledged.slot_online[4] }, { true, false },
+    "announcements are collected until the receiver goes quiet")
+  h:assert_eq(unacknowledged.transport.deferred, { OTHER }, "other reports during the announcement are deferred")
   h:assert(not callbacks.pairing_status(seeded).slots[1].connected, "a link-lost announcement disconnects the slot")
   h:assert(not callbacks.pairing_status(receiver({}, { MOUSE })).slots[1].connected,
     "a slot never announced is not reported connected")

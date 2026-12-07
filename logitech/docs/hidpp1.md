@@ -61,7 +61,7 @@ All addressed to the receiver itself (`devnum = 0xFF`).
 
 1. Read the notification flags; write them back with wireless and software-present added, unless both are already set. The receiver sends `0x41` announcements only while the wireless flag is on.
 2. Read `0x02B5` selector `0x03` for the pairing-slot count.
-3. Write `0x0002 [02 00 00]` and wait for its acknowledgement. The receiver answers with one `0x41` per paired slot (§3), which seeds the per-slot link state. Announcements that arrive before the acknowledgement are deferred to `event` with the other notifications.
+3. Write `0x0002 [02 00 00]`. The receiver answers with one `0x41` per paired slot (§3), then acknowledges the write. Initialization collects the announcements itself, recording each slot's link state, until the acknowledgement (or its `0x8F` error) arrives or the line stays quiet for the normal request budget ([protocol.md](protocol.md)). Other reports read meanwhile are deferred to `event`; an announcement that arrives after the acknowledgement takes the normal `0x41` path.
 
 ### Device count
 

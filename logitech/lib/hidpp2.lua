@@ -402,6 +402,28 @@ local function receiver_children(dev)
   return hidpp1.receiver_children(dev, branded, function(kind) return paired_device_type(dev, kind) end)
 end
 
+local function announce_slots(dev)
+  send(dev, packet(DIRECT, 0x80, 0x02, bytes(0x02), false))
+  local deadline, empties = halod.monotonic_ms() + DISPATCH_BUDGET_MS, 0
+  while halod.monotonic_ms() < deadline and empties < MAX_EMPTY_WINDOWS do
+    local reply = dev.transport:read_any(MAX_REPORT_BYTES)
+    if #reply < 4 then
+      empties = empties + 1
+    else
+      empties = 0
+      local devnum, sub = reply:byte(2), reply:byte(3)
+      if sub == 0x41 and devnum >= 1 and devnum <= 6 then
+        dev.slot_online[devnum] = ((reply:byte(5) or 0x40) & 0x40) == 0
+      elseif devnum == DIRECT and ((sub == 0x80 and reply:byte(4) == 0x02)
+          or (sub == 0x8f and reply:byte(4) == 0x80 and reply:byte(5) == 0x02)) then
+        return
+      else
+        dev.transport:defer_event(reply)
+      end
+    end
+  end
+end
+
 -- Receiver information (0x02B5 selector 0x03): bytes 2-5 serial, byte 7 the
 -- number of pairing slots this receiver offers.
 local function receiver_capacity(dev)
@@ -814,7 +836,7 @@ local function describe_device(dev)
     dev.receiver = { name = dev.receiver.name,
       max_slots = receiver_capacity(dev) or dev.receiver.max_slots }
     dev.slot_online = {}
-    pcall(v1_write, dev, DIRECT, 0x0002, bytes(0x02), true)
+    pcall(announce_slots, dev)
     return { ok = true, model = dev.receiver.name, device_type = "dongle", capabilities = { "pairing" } }
   end
   local devnum = tonumber(dev.match.key) or dev.match.index or DIRECT
