@@ -632,8 +632,110 @@ local function feature_decode_tests(h, report)
 
 end
 
+local function receiver_pairing_tests(h)
+  local callbacks = halod.require("lib.hidpp2")(halod.require("lib.hidpp1"))
+  local function frame(report_id, devnum, sub, address, data)
+    local out = { report_id, devnum, sub, address }
+    for _, b in ipairs(data or {}) do out[#out + 1] = b end
+    while #out < (report_id == 0x10 and 7 or 20) do out[#out + 1] = 0 end
+    return string.char(table.unpack(out))
+  end
+  local ACK_B2 = frame(0x10, 0xff, 0x80, 0xb2, {})
+  local function receiver(replies, children)
+    local transport = { written = {}, deferred = {}, replies = replies or {} }
+    function transport.write(self, data) self.written[#self.written + 1] = { data:byte(1, -1) } end
+    function transport.has_companion() return false end
+    function transport.read_any(self) return table.remove(self.replies, 1) or "" end
+    function transport.defer_event(self, report) self.deferred[#self.deferred + 1] = report end
+    return { transport = transport, match = { pid = 0xc52b },
+      receiver = { name = "Logitech Unifying Receiver", max_slots = 6 }, pairing_children = children }
+  end
+  local function event(dev, report) return callbacks.event(dev, { transport = "hid", report = report }) end
+  local function connection(slot, info) return frame(0x10, slot, 0x41, 0x04, { info, 0x40, 0xb0 }) end
+  local LOCK_CLOSED = frame(0x10, 0xff, 0x4a, 0x00, { 0x00 })
+  local MOUSE = { index = 1, id = "logitech-12345678", name = "Logitech M720" }
+
+  local seeded = receiver({
+    frame(0x10, 0xff, 0x81, 0x00, { 0, 0x09, 0 }),
+    frame(0x10, 0xff, 0x8f, 0x83, { 0xb5, 0x02 }),
+    connection(1, 0x02),
+    connection(2, 0x42),
+    frame(0x10, 0xff, 0x80, 0x02, {}),
+  })
+  h:assert(callbacks.initialize(seeded).ok, "a receiver initializes")
+  h:assert_eq(#seeded.transport.written, 3, "flags that are already set are not written again")
+  local seed_write = seeded.transport.written[#seeded.transport.written]
+  h:assert_eq(seed_write, { 0x10, 0xff, 0x80, 0x02, 0x02, 0, 0 },
+    "initialization asks the receiver to announce every paired slot")
+  for _, report in ipairs(seeded.transport.deferred) do event(seeded, report) end
+  seeded.pairing_children = { MOUSE, { index = 2, id = "logitech-87654321", name = "Logitech K270" } }
+  local seeded_slots = callbacks.pairing_status(seeded).slots
+  h:assert_eq({ seeded_slots[1].connected, seeded_slots[2].connected }, { true, false },
+    "a slot is connected only while its last announcement has the link established")
+  event(seeded, connection(1, 0x42))
+  h:assert(not callbacks.pairing_status(seeded).slots[1].connected, "a link-lost announcement disconnects the slot")
+  h:assert(not callbacks.pairing_status(receiver({}, { MOUSE })).slots[1].connected,
+    "a slot never announced is not reported connected")
+
+  local KINDS = { [1] = "keyboard", [2] = "mouse", [3] = "keyboard", [4] = "other", [7] = "other",
+    [8] = "mouse", [9] = "mouse", [0x0a] = "other", [0x0d] = "headset" }
+  for kind, expected in pairs(KINDS) do
+    local listed = receiver({
+      frame(0x10, 0xff, 0x81, 0x02, { 0, 1 }),
+      frame(0x11, 0xff, 0x83, 0xb5, { 0x20, 0, 0, 0x40, 0xb0, 0, 0, kind }),
+      frame(0x11, 0xff, 0x83, 0xb5, { 0x30, 0x12, 0x34, 0x56, 0x78 }),
+      frame(0x11, 0xff, 0x83, 0xb5, { 0x40, 0 }),
+    })
+    listed.receiver.max_slots = 1
+    h:assert_eq(callbacks.enumerate_controllers(listed)[1].device_type, expected,
+      string.format("pairing kind 0x%02x is a %s", kind, expected))
+  end
+
+  local cancelled = receiver({ ACK_B2 })
+  callbacks.start_pairing(cancelled, 30)
+  callbacks.stop_pairing(cancelled)
+  event(cancelled, LOCK_CLOSED)
+  h:assert_eq(callbacks.pairing_status(cancelled).state, "idle", "a cancelled pairing returns to idle")
+
+  local expired = receiver({ ACK_B2 })
+  callbacks.start_pairing(expired, 30)
+  local expired_outcome = event(expired, LOCK_CLOSED)
+  h:assert(expired_outcome.children_changed == nil, "a lock closing with no linked device registers nothing")
+  h:assert(callbacks.pairing_status(expired).state ~= "paired", "a lock closing with no linked device is not paired")
+
+  local known = receiver({ ACK_B2 }, { MOUSE })
+  callbacks.start_pairing(known, 30)
+  event(known, connection(1, 0x02))
+  h:assert_eq(callbacks.pairing_status(known).state, "listening", "a known slot reconnecting is not a pairing")
+  event(known, connection(3, 0x42))
+  h:assert_eq(callbacks.pairing_status(known).state, "listening", "a new slot without a link is not a pairing")
+  event(known, connection(3, 0x02))
+  h:assert_eq(callbacks.pairing_status(known).state, "paired", "a new slot with a link is a pairing")
+  event(known, LOCK_CLOSED)
+  h:assert_eq(callbacks.pairing_status(known).state, "paired", "the lock closing keeps the completed pairing")
+
+  local full = receiver({ frame(0x10, 0xff, 0x8f, 0x80, { 0xb2, 0x05 }) })
+  local opened, open_error = pcall(callbacks.start_pairing, full, 30)
+  h:assert(not opened and tostring(open_error):find("no free pairing slot", 1, true),
+    "a refused lock-open reports a full receiver")
+  h:assert_eq(callbacks.pairing_status(full).state, "idle", "a refused lock-open never listens")
+  h:assert_eq(full.transport.written[1], { 0x10, 0xff, 0x80, 0xb2, 0x01, 0, 30 }, "the lock-open carries the timeout")
+
+  local refused = receiver({ frame(0x10, 0xff, 0x8f, 0x80, { 0xb2, 0x03 }) }, { MOUSE })
+  h:assert(not pcall(callbacks.unpair, refused, 1), "a refused unpair fails")
+  h:assert_eq(#callbacks.pairing_status(refused).slots, 1, "a refused unpair keeps the child listed")
+  local unpaired = receiver({ ACK_B2 }, { MOUSE })
+  callbacks.unpair(unpaired, 1)
+  h:assert_eq(unpaired.transport.written[1], { 0x10, 0xff, 0x80, 0xb2, 0x03, 1, 0 }, "the unpair names the slot")
+  h:assert_eq(#callbacks.pairing_status(unpaired).slots, 0, "an acknowledged unpair removes the child")
+  local silent = receiver({}, { MOUSE })
+  h:assert(not pcall(callbacks.unpair, silent, 1), "an unanswered unpair fails")
+  h:assert_eq(#callbacks.pairing_status(silent).slots, 1, "an unanswered unpair keeps the child listed")
+end
+
 return function(h)
   lighting_power_tests(h)
+  receiver_pairing_tests(h)
   local function report(report_id, devnum, sub, address, data)
     local out = { report_id, devnum, sub, address }
     for _, b in ipairs(data or {}) do out[#out + 1] = b end
@@ -1156,6 +1258,7 @@ return function(h)
     report(0x10, 0xff, 0x81, 0, {0x01,0x10,0x02}),
     report(0x10, 0xff, 0x80, 0, {0,9,0}),
     report(0x11, 0xff, 0x83, 0xb5, { 0x03, 0x4b, 0xa7, 0xd6, 0x46, 0x07, 0x02, 0x1a, 0xff, 0x02 }),
+    report(0x10, 0xff, 0x80, 0x02, {}),
     report(0x10, 0xff, 0x81, 0x02, { 0, 1 }),
     report(0x11, 0xff, 0x83, 0xb5, { 0x30, 0, 0, 0x12, 0x34 }), -- stale bank reply
     report(0x11, 0xff, 0x83, 0xb5, { 0x20, 0, 0, 0x40, 0xb0, 0, 0, 0x01 }),
@@ -1192,6 +1295,7 @@ return function(h)
     report(0x10, 0xff, 0x81, 0, {0,0,0}),
     report(0x10, 0xff, 0x80, 0, {0,9,0}),
     report(0x11, 0xff, 0x83, 0xb5, { 0x03, 0x12, 0x34, 0x56, 0x78 }),
+    report(0x10, 0xff, 0x80, 0x02, {}),
     report(0x10, 0xff, 0x81, 0x02, { 0, 1 }),
     report(0x11, 0xff, 0x83, 0xb5, { 0x20, 0, 0, 0x12, 0x34, 0, 0, 0x02 }),
     report(0x11, 0xff, 0x83, 0xb5, { 0x30, 0x12, 0x34, 0x56, 0x78 }),
@@ -1630,6 +1734,7 @@ return function(h)
     report(0x10, 0xff, 0x81, 0, {0,0,0}),
     report(0x10, 0xff, 0x80, 0, {0,9,0}),
     report(0x11, 0xff, 0x83, 0xb5, { 0x03, 0x4b, 0xa7, 0xd6, 0x46, 0x07, 0x02, 0x1a, 0xff, 0x02 }),
+    report(0x10, 0xff, 0x80, 0x02, {}),
     report(0x10, 0xff, 0x81, 0x02, { 0, 1 }),
     report(0x11, 0xff, 0x83, 0xb5, { 0x20, 0, 0, 0x40, 0xb0 }),
     report(0x11, 0xff, 0x83, 0xb5, { 0x30, 0xab, 0xcd, 0xef, 0x12 }),
@@ -1646,6 +1751,7 @@ return function(h)
     report(0x10, 0xff, 0x81, 0, {0,0,0}),
     report(0x10, 0xff, 0x80, 0, {0,9,0}),
     report(0x11, 0xff, 0x83, 0xb5, { 0x03, 0x4b, 0xa7, 0xd6, 0x46, 0x07, 0x02, 0x1a, 0xff, 0x02 }),
+    report(0x10, 0xff, 0x80, 0x02, {}),
     report(0x10, 0xff, 0x81, 0x02, { 0, 1 }),
     report(0x10, 0xff, 0x8f, 0x83, { 0xb5, 0x09 }),
     report(0x11, 0xff, 0x83, 0xb5, { 0x21, 0, 0, 0x40, 0x99, 0, 0, 0x02 }),
@@ -1662,28 +1768,36 @@ return function(h)
   h:assert_eq(sparse_writes[3].data[5], 0x21, "sparse scan continues to paired slot 2")
   h:assert_eq(sparse_writes[4].data[5], 0x31, "sparse scan reads slot 2 extended identity")
 
-  -- Pairing-lock notifications are HID++ 1.0 packets. Byte 4 is the lock
-  -- state, not a HID++ 2.0 software id: an open notification must reach Lua,
-  -- and a clean close must both finish the UI state and rescan receiver slots.
-  local pairing_rx = h:open({ pid = 0xc547, reads = {report(0x10,0xff,0x81,0,{0,0,0}), report(0x10,0xff,0x80,0,{0,9,0})} })
-  h:assert(pairing_rx:initialize(), "pairing event receiver initializes")
-  pairing_rx:queue_event(report(0x10, 0xff, 0x4a, 0x01, { 0x00 }))
-  local pairing_open = pairing_rx:pump_events()
-  h:assert_eq(#pairing_open, 1, "pairing lock-open notification reaches the receiver root")
-  h:assert(pairing_open[1].state_changed, "pairing lock-open updates UI state")
-  h:assert(not pairing_open[1].children_changed, "opening pairing does not rescan children")
-  pairing_rx:queue_event(report(0x10, 0xff, 0x4a, 0x00, { 0x00 }))
-  local pairing_done = pairing_rx:pump_events()
-  h:assert_eq(#pairing_done, 1, "pairing lock-close notification reaches the receiver root")
-  h:assert(pairing_done[1].state_changed, "successful pairing exits listening state")
-  h:assert(pairing_done[1].children_changed, "successful pairing requests child registration")
-  local pairing_writes = pairing_rx:writes()
-  h:assert_eq(pairing_writes[#pairing_writes].data[3], 0x80,
-    "successful pairing nudges the HID++ 1.0 receiver")
-  h:assert_eq(pairing_writes[#pairing_writes].data[4], 0x02,
-    "pairing nudge writes the device-count register")
-  h:assert_eq(pairing_writes[#pairing_writes].data[5], 0x02,
-    "pairing nudge requests connection rebroadcast")
+  local function pairing_rx()
+    local rx = h:open({ pid = 0xc547, reads = {
+      report(0x10, 0xff, 0x81, 0, { 0, 0, 0 }),
+      report(0x10, 0xff, 0x80, 0, { 0, 9, 0 }),
+      report(0x11, 0xff, 0x83, 0xb5, { 0x03, 0x4b, 0xa7, 0xd6, 0x46, 0x07, 0x02 }),
+      report(0x10, 0xff, 0x80, 0x02, {}),
+    } })
+    h:assert(rx:initialize(), "pairing event receiver initializes")
+    rx:queue_event(report(0x10, 0xff, 0x4a, 0x01, { 0x00 }))
+    local opened = rx:pump_events()
+    h:assert_eq(#opened, 1, "pairing lock-open notification reaches the receiver root")
+    h:assert(opened[1].state_changed, "pairing lock-open updates UI state")
+    h:assert(not opened[1].children_changed, "opening pairing does not rescan children")
+    rx:clear()
+    return rx
+  end
+  local linked_rx = pairing_rx()
+  linked_rx:queue_event(report(0x10, 0x02, 0x41, 0x04, { 0x02, 0x40, 0xb0 }))
+  h:assert(linked_rx:pump_events()[1].children_changed, "a linked device rescans children")
+  linked_rx:queue_event(report(0x10, 0xff, 0x4a, 0x00, { 0x00 }))
+  local pairing_done = linked_rx:pump_events()
+  h:assert(pairing_done[1].children_changed, "a pairing with a linked device requests child registration")
+  h:assert_eq(linked_rx:writes()[#linked_rx:writes()].data, { 0x10, 0xff, 0x80, 0x02, 0x02, 0, 0 },
+    "a completed pairing asks the receiver to rebroadcast its connections")
+  local unlinked_rx = pairing_rx()
+  unlinked_rx:queue_event(report(0x10, 0xff, 0x4a, 0x00, { 0x00 }))
+  local unlinked_done = unlinked_rx:pump_events()
+  h:assert(unlinked_done[1].state_changed, "a lock that closes leaves the listening state")
+  h:assert(not unlinked_done[1].children_changed, "a lock that closes without a linked device registers nothing")
+  h:assert_eq(#unlinked_rx:writes(), 0, "a lock that closes without a linked device sends nothing")
 
   -- G560 speaker: long-only HID++ 2.0 with the live feature table and replies.
   local function g560_dev()
@@ -2108,6 +2222,7 @@ return function(h)
     report(0x10, 0xff, 0x81, 0, {0,0,0}),
     report(0x10, 0xff, 0x80, 0, {0,9,0}),
     report(0x11, 0xff, 0x83, 0xb5, { 0x03, 0x4b, 0xa7, 0xd6, 0x46, 0x07, 0x02, 0x1a, 0xff, 0x02 }),
+    report(0x10, 0xff, 0x80, 0x02, {}),
     report(0x10, 0xff, 0x81, 0x02, { 0, 1 }),
     report(0x11, 0xff, 0x83, 0xb5, { 0x20, 0x1b, 0x08, 0x40, 0xb7, 0x11, 0, 0x01 }),
     report(0x11, 0xff, 0x83, 0xb5, { 0x30, 0x68, 0x2f, 0xd5, 0xfd }),

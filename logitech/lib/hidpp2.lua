@@ -218,7 +218,8 @@ for _, family in ipairs(RECEIVER_FAMILIES) do
   end
 end
 
-local PAIRED_KINDS = { [1] = "keyboard", [2] = "mouse", [3] = "keyboard", [0x0d] = "headset" }
+local PAIRED_KINDS = { [1] = "keyboard", [2] = "mouse", [3] = "keyboard", [8] = "mouse", [9] = "mouse",
+  [0x0d] = "headset" }
 
 local function paired_device_type(kind)
   return kind and PAIRED_KINDS[kind & 0x0f] or "other"
@@ -683,9 +684,11 @@ local function describe_device(dev)
     local ok, flags = pcall(v1_read, dev, DIRECT, 0x0000)
     local f0, f1, f2 = 0, 0, 0
     if ok then f0, f1, f2 = flags:byte(1) or 0, flags:byte(2) or 0, flags:byte(3) or 0 end
-    v1_write(dev, DIRECT, 0x0000, bytes(f0, f1 | 0x09, f2), true)
+    if (f1 & 0x09) ~= 0x09 then v1_write(dev, DIRECT, 0x0000, bytes(f0, f1 | 0x09, f2), true) end
     dev.receiver = { name = dev.receiver.name,
       max_slots = receiver_capacity(dev) or dev.receiver.max_slots }
+    dev.slot_online = {}
+    pcall(v1_write, dev, DIRECT, 0x0002, bytes(0x02), true)
     return { ok = true, model = dev.receiver.name, capabilities = { "pairing" } }
   end
   local devnum = tonumber(dev.match.key) or dev.match.index or DIRECT
@@ -927,6 +930,21 @@ local function release_on_close(dev)
   end
 end
 
+local function pairing_command(dev, args)
+  local ok, err = pcall(v1_write, dev, DIRECT, 0x00b2, args, true)
+  if ok then return end
+  local code, receiver = hidpp_error(err)
+  if receiver and code == 0x05 then error("no free pairing slot on the receiver", 0) end
+  error(err, 0)
+end
+
+local function known_slot(dev, slot)
+  for _, child in ipairs(dev.pairing_children or {}) do
+    if child.index == slot then return true end
+  end
+  return false
+end
+
 callbacks = {
   event_source = function(event)
     local report = event.report
@@ -954,8 +972,8 @@ callbacks = {
   end,
   start_pairing = function(dev, timeout_secs)
     if not dev.receiver then error("pairing is receiver-only") end
-    v1_write(dev, DIRECT, 0x00b2, bytes(0x01, 0, math.min(255, timeout_secs)))
-    dev.pairing_state, dev.pairing_error = "listening", nil
+    pairing_command(dev, bytes(0x01, 0, math.min(255, timeout_secs)))
+    dev.pairing_state, dev.pairing_error, dev.pairing_linked = "listening", nil, nil
   end,
   stop_pairing = function(dev)
     if not dev.receiver then error("pairing is receiver-only") end
@@ -964,8 +982,9 @@ callbacks = {
   end,
   unpair = function(dev, slot)
     if not dev.receiver then error("pairing is receiver-only") end
-    v1_write(dev, DIRECT, 0x00b2, bytes(0x03, slot))
+    pairing_command(dev, bytes(0x03, slot))
     dev.pairing_state = "idle"
+    if dev.slot_online then dev.slot_online[slot] = nil end
     if dev.pairing_children then
       local remaining = {}
       for _, child in ipairs(dev.pairing_children) do
@@ -979,7 +998,8 @@ callbacks = {
     local children = dev.pairing_children or {}
     local slots = {}
     for _, child in ipairs(children) do
-      slots[#slots + 1] = { slot = child.index, device_id = child.id, name = child.name, connected = true }
+      slots[#slots + 1] = { slot = child.index, device_id = child.id, name = child.name,
+        connected = dev.slot_online ~= nil and dev.slot_online[child.index] == true }
     end
     return { state = dev.pairing_state or "idle", error = dev.pairing_error,
       max_slots = dev.receiver.max_slots, slots = slots }
@@ -1028,10 +1048,17 @@ callbacks = {
         if open then
           dev.pairing_state, dev.pairing_error = "listening", nil
           return { state_changed = true }
-        elseif code == 0 then
+        elseif code == 0 and dev.pairing_linked then
+          dev.pairing_linked = nil
           v1_write(dev, DIRECT, 0x0002, bytes(0x02))
           dev.pairing_state, dev.pairing_error = "paired", nil
           return { state_changed = true, children_changed = true }
+        elseif code == 0 and dev.pairing_state == "listening" then
+          dev.pairing_state, dev.pairing_error = "error", "no device paired before the pairing window closed"
+          return { state_changed = true }
+        elseif code == 0 then
+          dev.pairing_state, dev.pairing_error = "idle", nil
+          return { state_changed = true }
         else
           local errors = {
             [1] = "no device found before the pairing window closed",
@@ -1044,8 +1071,11 @@ callbacks = {
           return { state_changed = true }
         end
       elseif sub == 0x41 then
-        if dev.pairing_state == "listening" then
-          dev.pairing_state, dev.pairing_error = "paired", nil
+        local online = ((event.report:byte(5) or 0x40) & 0x40) == 0
+        dev.slot_online = dev.slot_online or {}
+        dev.slot_online[report_devnum] = online
+        if dev.pairing_state == "listening" and online and not known_slot(dev, report_devnum) then
+          dev.pairing_state, dev.pairing_error, dev.pairing_linked = "paired", nil, true
         end
         return { state_changed = true, children_changed = true }
       end
