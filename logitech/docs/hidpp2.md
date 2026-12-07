@@ -219,6 +219,8 @@ Everything outside the DPI bytes is preserved verbatim on a DPI patch.
 
 G502 X Plus defaults in physical order: left, right, middle, back, DPI shift (thumb), forward, wheel left, wheel right, G9 profile cycle, G8 DPI up, G7 DPI down.
 
+**Default button actions.** A MOUSE_BUTTON_SPY mouse takes its default remap actions from the active profile's base bindings: binding *i* belongs to physical button *i + 1* (cid `(i XOR 8) + 1`). Special `03` becomes DPI cycle up, `04` DPI cycle down, and `07` a momentary DPI of the profile's shift stage (`dpi[dpi_shift]`); every other binding, profile cycle included, has no host default. A model profile with its own `defaults` list replaces them.
+
 **Codec** (`lib/hidpp2/profile.lua`): `parse` decodes every field above into a table (keeping the source bytes, so anything unknown survives) and `serialize` writes them back with a fresh CRC. DPI edits go through it; sectors shorter than the full layout fall back to patching only the DPI header.
 
 **Signature effect.** LED records 1–2 (active) and 3–4 (power saving) of the G502 X Plus profile hold the firmware's own signature animation, `0x0F`/`0x10` (other pairs: `0x18`/`0x19`, `0x1A`/`0x1B`). It is not in the RGB_EFFECTS table, so it is advertised from the profile as the native effect `signature` (named "Pulsar Point" on the G502 X Plus). Applying it writes all four records (active id in 1–2, inactive id in 3–4, brightness in p7) to the active writable profile when they differ, then releases LED software control (`setSWControl [01 00 00]`) so the firmware plays the profile lighting. Any later host effect reclaims control.
@@ -275,11 +277,11 @@ LIGHTSPEED headsets and the G560 speaker expose a vendor collection (usage page 
 
 ### BASS_TONE (`0x8305`)
 
-`0x00` getBassToneLevel returns `[level]` (0–100), and `0x10 [level]` sets it. Exposed as a range control, named per device: "Subwoofer Volume" (`subwoofer_volume`) on the G560, "Bass" (`bass_tone`) otherwise.
+`0x00` getBassToneLevel returns `[level]` (0–100), and `0x10 [level]` sets it. Exposed as the range control "Bass" (`bass_tone`); the G560's model profile names it "Subwoofer Volume" (`subwoofer_volume`).
 
 ### G560 speaker
 
-Feature table: `0x0003`, `0x0005`, `0x8070` (4 zones), `0x8010` (G1), `0x8310` (10 bands, −20…+6 dB), `0x8320`, `0x8040` (brightness 0–100), `0x8305`. Each zone reports `00` Off, `01` Static, `03` Color Cycle, `07` (unidentified), `0A` Breathing. Native effects use COLOR_LED_EFFECTS `setZoneEffect` (`0x30`) with the same parameter layouts as RGB_EFFECTS. Zone names (Left/Right Secondary, Left/Right Primary) and EQ presets (Flat, FPS, MOBA, Bass Boost, Cinematic, Communications) come from the device profile. The jack detection feature (`0x8320`) isn't used.
+Feature table: `0x0003`, `0x0005`, `0x8070` (4 zones), `0x8010` (G1), `0x8310` (10 bands, −20…+6 dB), `0x8320`, `0x8040` (brightness 0–100), `0x8305`. Each zone reports `00` Off, `01` Static, `03` Color Cycle, `07` (unidentified), `0A` Breathing. Native effects use COLOR_LED_EFFECTS `setZoneEffect` (`0x30`) with the same parameter layouts as RGB_EFFECTS. Its model profile adds the zone names (Left/Right Secondary, Left/Right Primary), the bass control's name and the brightness levels the firmware accepts (0, 25, 50, 100: getInfo reports four steps but not their values). The jack detection feature (`0x8320`) isn't used.
 
 ### RGB_EFFECTS (`0x8071`)
 
@@ -294,6 +296,8 @@ Feature table: `0x0003`, `0x0005`, `0x8070` (4 zones), `0x8010` (G1), `0x8310` (
 `rgb_static_slots` scans every zone's slots and records the static slot plus a `firmware id → slot` map (`dev.lighting.effect_slots`). A slot is a position in that zone's table, so the same effect sits at different slots on different devices; effects are always addressed by firmware id, never by a fixed slot.
 
 **Static** writes `<zone> <static slot> R G B 64 0B B8 64 00 00 00 01 00 00`.
+
+**Zone names** come from the zone's location (getInfo / zone reply bytes 2–3, BE), with the COLOR_LED_EFFECTS location names below; a zone with no known location is "Zone *n*", and a location outside the list is logged once.
 
 **Native effects** are derived from the firmware table, not from a per-device list. `resolve_native_effects` picks, per zone, the first variant the zone reports, and advertises an effect when any zone has one. Applying writes every such zone with persist `0x01`.
 
@@ -331,7 +335,19 @@ pixmap frames can leave one strip LED at its previous colour.
 
 **Per-key takes precedence over zones.** A device that advertises per-key LEDs is exposed as one per-key channel however many `0x8071` zones it reports (a keyboard with a separate logo zone reports two); the zones remain the addressing unit for native effects only.
 
-**Discovered keyboards.** Every per-key keyboard gets its layout from the firmware; no model has a hand-written key table. Standard keys use LED id = HID keyboard usage − 3 (`A` = 1 … `Menu` = 98, modifiers 104–111; id 47 is the ISO hash key). A per-key device whose bitmap contains the letter keys is a keyboard: the full-size template when any numpad id (80–96) is advertised, TKL otherwise. Vendor ids above 111 (media keys, G-keys, logo) are laid out in ascending order in a row above the keys; usage-range ids with no standard key stay addressable but unplaced. A model profile may only add data the firmware cannot report: the physical cell of a vendor key (`extra_key_cells`) and `gkeys_on_function_row` where G-keys share the F-row.
+**Discovered keyboards.** Every per-key keyboard gets its layout from the firmware; no model has a hand-written key table. Standard keys use LED id = HID keyboard usage − 3 (`A` = 1 … `Menu` = 98, modifiers 104–111; id 47 is the ISO hash key). A per-key device whose bitmap contains the letter keys is a keyboard: the full-size template when any numpad id (80–96) is advertised, TKL otherwise. Vendor ids above 111 (media keys, G-keys, logo) are laid out in ascending order in a row above the keys; usage-range ids with no standard key stay addressable but unplaced. A model profile may only add data the firmware cannot report: the physical cell of a vendor key (`extra_key_cells`), the control id behind a vendor key (`vendor_key_controls`) and `gkeys_on_function_row` where G-keys share the F-row.
+
+### Model profiles
+
+[`lib/hidpp2/profiles.lua`](../lib/hidpp2/profiles.lua) holds the only per-model data, matched by USB product ID or wireless ID. Every other device gets the device-derived values above, and so does a listed model for anything its profile leaves out. A profile changes labels, positions and bindings, never which capabilities a device publishes:
+
+| Model | Profile data | Without it |
+|-------|--------------|------------|
+| G502 X Plus (`C095`, wpid `4099`) | button names, LED order, signature effect name, default actions | numbered buttons beyond the first four, firmware LED order, "Signature"; the same defaults from the onboard profile |
+| G502 Hero (`C08B`) | button names, default actions | as above |
+| PRO X TKL (`C352`, wpid `40B0`) | vendor key cells, G-keys on F1–F*n* | vendor keys in the generic row; F-keys not tied to G-key remaps |
+| G915 X (`C356`, wpid `40B5`) | vendor key cells, vendor key control ids | vendor keys in the generic row; G-keys and media keys not selectable from the keyboard picture |
+| G560 (`0A78`) | zone names, bass control name, brightness levels, EQ presets | location zone names, `bass_tone`, any brightness value, the same presets from the band frequencies |
 
 ### PROFILE_MANAGEMENT (`0x8101`) - `lib/hidpp2/profile_mgmt.lua`
 
@@ -420,7 +436,7 @@ The **older** LED effect-type system, used by devices that predate `0x8071` RGB_
 |----------|-----------|--------|-------|
 | GKEY getCount (`0x00`) | `11 dd fi 01 ··` | none | reply byte 0 = G-key count (only first 16 addressable) |
 | GKEY enableSoftwareControl (`0x20`) | `11 dd fi 21 <enabled> ··` | `[0/1]` | **global** toggle, enabled when any mapping exists |
-| SPY getNbButtons (`0x00`) | `11 dd fi 01 ··` | none | reply byte 0 = physical button count (G502 X Plus: 11) |
+| SPY getNbButtons (`0x00`) | `11 dd fi 01 ··` | none | reply byte 0 = physical button count (G502 X Plus: 11); read unless a model profile names the buttons |
 | SPY startSpy (`0x10`) | `11 dd fi 11 ··` | none | sent when the first button is mapped |
 | SPY stopSpy (`0x20`) | `11 dd fi 21 ··` | none | sent when the last mapping is cleared |
 | SPY getRemapping (`0x30`) | `11 dd fi 31 ··` | none | 16-byte remap table, read at discovery |
@@ -429,6 +445,8 @@ The **older** LED effect-type system, used by devices that predate `0x8071` RGB_
 GKEY uses a single **global** software-control toggle. MOUSE_BUTTON_SPY reports every button through the spy event once started, and its **remap table** decides what each physical button still sends natively: entry *n−1* is the HID button that physical button *n* reports, `0` reports nothing. A G502 X Plus defaults to `01 02 03 04 00 05 00 00 00 00 00` (left, right, middle, back, -, forward). A button's entry is set to `0` while its action on the current layer is non-native: base mappings always, shifted mappings only while the daemon reports the global layer shift as held (`key_remap_layer`). A button mapped only on the shift layer therefore keeps its native click on the normal layer. Clearing a mapping restores the default entry. REPROG_CONTROLS_V4 applies the same rule to its per-control divert.
 
 Physical button *n* is bit *n−1* of the spy event's **big-endian** u16. The plugin's cids number the same bits little-endian (`cid = bit + 1`), so physical button *n* is cid `((n − 1) XOR 8) + 1`: left click = cid 9, G9 = cid 1.
+
+The firmware reports how many buttons it has but not what they are, so the plugin lists physical buttons 1 to getNbButtons and names the four every mouse shares: Left Click, Right Click, Middle Click, Back; the rest are "Button *n*". A model profile (`buttons`) replaces the list with the model's own names and drops buttons it does not list.
 
 ### FULL_KEY_CUSTOMIZATION (`0x1b05`) / CONTROL_LIST (`0x1b10`) - `lib/hidpp2/fkc.lua`
 
@@ -481,7 +499,9 @@ Mic feedback into the earcups: a single unsigned byte, `0–100`.
 
 ### EQUALIZER (`0x8310`) - gaming headsets
 
-A graphic equalizer of **N signed-dB bands** read from the device; no named presets (one editable custom curve). `Hidpp20::read_equalizer` returns `EqReading { info, freqs, bands }`.
+A graphic equalizer of **N signed-dB bands** read from the device, plus one editable custom curve. `equalizer_read` reads the info, the band frequencies and the current levels.
+
+**Presets.** The device stores no named presets. A device whose band frequencies are exactly 32, 64, 125, 250, 500, 1000, 2000, 4000, 8000 and 16000 Hz (the G560) is offered Flat, FPS, MOBA, Bass Boost, Cinematic and Communications; any other band set gets only the custom curve. The preset matching the current levels is selected.
 
 | Function | Bytes sent | Params | Notes |
 |----------|-----------|--------|-------|

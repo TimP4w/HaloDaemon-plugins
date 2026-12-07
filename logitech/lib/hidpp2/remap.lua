@@ -12,6 +12,8 @@ local FKC, CONTROL_LIST = api.full_key_customization, api.control_list
 local fkc, write_fkc_presets = api.fkc, api.write_fkc_presets
 local CONTROLS = halod.require("lib.hidpp2.controls")
 
+local SPY_SLOT_NAMES = { [0] = "Left Click", [1] = "Right Click", [2] = "Middle Click", [3] = "Back" }
+
 local function action_is_native(action)
   return not action or action.type == nil or action.type == "native"
 end
@@ -40,10 +42,13 @@ local function remap_buttons(dev)
   elseif features[MOUSE_BUTTON_SPY] then
     backend = "spy"
     local labels = dev.profile.buttons
-    for i = 1, 16 do
-      if not labels or labels[i] then
-        buttons[#buttons + 1] = { cid = i, label = labels and labels[i] or ("Button " .. i), divertable = true, group = 0 }
-      end
+    local count = 0
+    if not labels then count = math.min(request(dev, devnum, features[MOUSE_BUTTON_SPY], 0x00):byte(1) or 0, 16) end
+    for cid = 1, 16 do
+      local slot = (cid - 1) ~ 8
+      local label = labels and labels[cid]
+      if not labels and slot < count then label = SPY_SLOT_NAMES[slot] or ("Button " .. (slot + 1)) end
+      if label then buttons[#buttons + 1] = { cid = cid, label = label, divertable = true, group = 0 } end
     end
   elseif features[FKC] and features[CONTROL_LIST] then
     backend = "fkc"

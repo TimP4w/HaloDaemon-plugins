@@ -765,6 +765,40 @@ local function receiver_pairing_tests(h)
     "a paired slot losing its link updates its state without a rescan")
 end
 
+local function g560_reads(report)
+  local reads = {
+    report(0x11, 0xff, 0x00, 0x0a, { 1 }),
+    report(0x11, 0xff, 0x01, 0x0a, { 9 }),
+  }
+  for _, code in ipairs({ 0x0001, 0x0003, 0x0005, 0x8070, 0x8010, 0x8310, 0x8320, 0x8040, 0x8305 }) do
+    reads[#reads + 1] = report(0x11, 0xff, 0x01, 0x1a, { code >> 8, code & 0xff })
+  end
+  local name = "G560 Gaming Speaker"
+  reads[#reads + 1] = report(0x11, 0xff, 0x03, 0x0a, { #name })
+  for offset = 0, #name - 1, 16 do
+    reads[#reads + 1] = report(0x11, 0xff, 0x03, 0x1a, { name:byte(offset + 1, math.min(#name, offset + 16)) })
+  end
+  reads[#reads + 1] = report(0x11, 0xff, 0x03, 0x2a, { 14 })
+  reads[#reads + 1] = report(0x11, 0xff, 0x02, 0x0a, { 1, 0x5a, 0x0b, 0x12, 0x34, 0, 0x08, 0x0a, 0x78 })
+  reads[#reads + 1] = report(0x11, 0xff, 0x05, 0x0a, { 1 })
+  reads[#reads + 1] = report(0x11, 0xff, 0x04, 0x0a, { 4, 0, 3, 0, 5 })
+  for zone = 0, 3 do
+    reads[#reads + 1] = report(0x11, 0xff, 0x04, 0x1a, { zone, 0, zone + 1, 5 })
+    for slot, id in ipairs({ 0x00, 0x01, 0x03, 0x07, 0x0a }) do
+      reads[#reads + 1] = report(0x11, 0xff, 0x04, 0x2a, { zone, slot - 1, 0, id })
+    end
+  end
+  reads[#reads + 1] = report(0x11, 0xff, 0x04, 0x8a, {})
+  reads[#reads + 1] = report(0x11, 0xff, 0x06, 0x0a, { 10, 26, 0, 0xec, 6 })
+  reads[#reads + 1] = report(0x11, 0xff, 0x06, 0x1a, { 0, 0, 32, 0, 64, 0, 125, 0, 250, 1, 244, 3, 232, 7, 208 })
+  reads[#reads + 1] = report(0x11, 0xff, 0x06, 0x1a, { 7, 15, 160, 31, 64, 62, 128 })
+  reads[#reads + 1] = report(0x11, 0xff, 0x06, 0x2a, {})
+  reads[#reads + 1] = report(0x11, 0xff, 0x09, 0x0a, { 50 })
+  reads[#reads + 1] = report(0x11, 0xff, 0x08, 0x0a, { 0, 100, 4, 0 })
+  reads[#reads + 1] = report(0x11, 0xff, 0x08, 0x1a, { 0, 50 })
+  return reads
+end
+
 local function wire_frame(report_id, devnum, sub, address, data)
   local out = { report_id, devnum, sub, address }
   for _, b in ipairs(data or {}) do out[#out + 1] = b end
@@ -1135,6 +1169,160 @@ local function identity_tests(h)
   log = original_log
 end
 
+local function generic_path_tests(h, report)
+  local function plugin() return halod.require("lib.hidpp2")(halod.require("lib.hidpp1")) end
+  local function frame(index, address, data) return wire_frame(0x11, 0xff, index, address, data) end
+  local function walk(codes)
+    return joined({ wire_frame(0x10, 0xff, 0x00, 0x0a, { 1 }) }, feature_table(0xff, 1, codes))
+  end
+  local function sector(index, bytes_)
+    local out = {}
+    for offset = 1, #bytes_, 16 do out[#out + 1] = frame(index, 0x5a, { table.unpack(bytes_, offset, offset + 15) }) end
+    return out
+  end
+  local function onboard(index, bindings)
+    local directory, profile = {}, {}
+    for i = 1, 256 do directory[i], profile[i] = 0xff, 0xff end
+    directory[1], directory[2], directory[3], directory[4] = 0, 1, 1, 0
+    profile[1], profile[2], profile[3] = 0, 1, 0
+    for i, dpi in ipairs({ 400, 800, 1600, 3200 }) do
+      profile[2 + 2 * i], profile[3 + 2 * i] = dpi & 0xff, dpi >> 8
+    end
+    for slot, binding in pairs(bindings) do
+      for k = 1, 4 do profile[32 + 4 * slot + k] = binding[k] end
+    end
+    for i = 209, 252 do profile[i] = 0 end
+    return joined({ frame(index, 0x0a, { 1, 1, 0, 1, 1, 0, 2, 0x01, 0x00 }), frame(index, 0x2a, { 1 }) },
+      sector(index, directory), { frame(index, 0x4a, { 0, 1 }) }, sector(index, profile))
+  end
+  local function mouse(code) return { 0x80, 0x01, 0, code } end
+  local function special(code) return { 0x90, code, 0, 0 } end
+  local function bitmap(ids, page)
+    local bits = {}
+    for i = 1, 14 do bits[i] = 0 end
+    for _, id in ipairs(ids) do
+      local bit = id - page * 112
+      if bit >= 0 and bit < 112 then bits[bit // 8 + 1] = bits[bit // 8 + 1] | (1 << (bit % 8)) end
+    end
+    return { 0, page, table.unpack(bits) }
+  end
+  local function per_key(index, ids)
+    return { frame(index, 0x0a, bitmap(ids, 0)), frame(index, 0x0a, bitmap(ids, 1)), frame(index, 0x0a, bitmap(ids, 2)) }
+  end
+  local function range(first, last, into)
+    into = into or {}
+    for id = first, last do into[#into + 1] = id end
+    return into
+  end
+  local spy_table = frame(3, 0x3a, { 1, 2, 3, 4, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 })
+
+  local tkl_ids = range(97, 111, range(1, 79))
+  for _, id in ipairs({ 150, 152, 153, 154, 155 }) do tkl_ids[#tkl_ids + 1] = id end
+  local full_ids = range(1, 111)
+  for _, id in ipairs({ 153, 155, 156, 157, 158, 180, 181, 182, 183, 184, 185, 186, 187, 188, 210 }) do
+    full_ids[#full_ids + 1] = id
+  end
+  local g560 = {}
+  for _, r in ipairs(g560_reads(report)) do g560[#g560 + 1] = string.char(table.unpack(r)) end
+
+  local models = {
+    { name = "G502 X Plus", pid = 0xc095, replies = joined(walk({ 0x0001, 0x8100, 0x8110, 0x8071, 0x8081 }),
+      onboard(2, { [0] = mouse(1), mouse(2), mouse(4), mouse(8), special(0x07), mouse(0x10), special(0x01),
+        special(0x02), special(0x0a), special(0x03), special(0x04) }),
+      { frame(3, 0x0a, { 11 }), spy_table,
+        frame(4, 0x0a, { 0, 0, 1 }), frame(4, 0x0a, { 0, 0, 0, 1, 1 }), frame(4, 0x0a, { 0, 0, 0, 1 }) },
+      per_key(5, range(1, 8)), { frame(4, 0x5a, {}) }) },
+    { name = "G502 Hero", pid = 0xc08b, replies = joined(walk({ 0x0001, 0x8100, 0x8110 }),
+      onboard(2, { [0] = mouse(1), mouse(2), mouse(4), mouse(8), mouse(0x10), special(0x07), special(0x04),
+        special(0x03), special(0x0a) }),
+      { frame(3, 0x0a, { 9 }), spy_table }) },
+    { name = "PRO X TKL", pid = 0xc352, replies = joined(walk({ 0x0001, 0x8010, 0x8081, 0x4540 }),
+      { frame(2, 0x0a, { 6 }) }, per_key(3, tkl_ids), { frame(4, 0x0a, { 1 }) }) },
+    { name = "G915 X", pid = 0xc356, replies = joined(walk({ 0x0001, 0x1b05, 0x1b10, 0x8081, 0x4540 }),
+      { frame(3, 0x0a, { 3 }), frame(3, 0x1a, { 0x01, 0x22, 0x01, 0x8f, 0x00, 0xe5 }) },
+      per_key(4, full_ids), { frame(5, 0x0a, { 1 }) }) },
+    { name = "G560", pid = 0x0a78, usage_page = 0xff43, usage = 0x0202, replies = g560 },
+  }
+
+  local function shape(result, dev, callbacks)
+    local out = { capabilities = result.capabilities, channels = {}, controls = {}, buttons = {}, defaults = {},
+      keys = {}, presets = {}, labels = {} }
+    if dev.equalizer then
+      for _, preset in ipairs(callbacks.get_equalizer(dev).presets) do out.presets[#out.presets + 1] = preset.id end
+    end
+    for _, channel in ipairs(result.channels or {}) do
+      out.channels[#out.channels + 1] = string.format("%s/%s/%d", channel.id, channel.topology, channel.led_count or 0)
+    end
+    for kind, list in pairs(result.controls or {}) do
+      for _, control in ipairs(list) do out.controls[#out.controls + 1] = kind .. ":" .. control.key end
+    end
+    table.sort(out.controls)
+    for _, button in ipairs(result.key_remap and result.key_remap.buttons or {}) do
+      out.buttons[#out.buttons + 1] = button.cid
+      out.labels[button.cid] = button.label
+    end
+    for _, mapping in ipairs(result.key_remap and result.key_remap.default_mappings or {}) do
+      local base = mapping.base
+      out.defaults[#out.defaults + 1] = string.format("%d:%s:%s", mapping.cid, base.type,
+        tostring(base.direction or base.dpi))
+    end
+    table.sort(out.defaults)
+    for _, variant in ipairs({ "ansi", "iso" }) do
+      for _, key in ipairs(result.keyboard and result.keyboard[variant].keys or {}) do
+        out.keys[#out.keys + 1] = variant .. ":" .. key.led_id .. ":" .. tostring(key.key)
+      end
+    end
+    return out
+  end
+
+  local original_log = log
+  log = function() end
+  for _, model in ipairs(models) do
+    local function run(pid)
+      local dev = { match = { vid = 0x046d, pid = pid, usage_page = model.usage_page or 0xff00, usage = model.usage or 1 },
+        transport = fake_transport({ table.unpack(model.replies) }) }
+      local callbacks = plugin()
+      local result = callbacks.initialize(dev)
+      h:assert(result.ok, string.format("%s initializes with pid 0x%04x", model.name, pid))
+      return shape(result, dev, callbacks)
+    end
+    local with_table, generic = run(model.pid), run(0xc0de)
+    h:assert(#with_table.capabilities > 0, model.name .. " fixture publishes capabilities")
+    h:assert_eq(generic.capabilities, with_table.capabilities,
+      model.name .. ": the generic path yields the per-model table's capability list")
+    h:assert_eq(generic.channels, with_table.channels, model.name .. ": the generic path finds the same LED channels")
+    h:assert_eq(generic.buttons, with_table.buttons, model.name .. ": the generic path finds the same buttons")
+    h:assert_eq(generic.defaults, with_table.defaults, model.name .. ": the generic path finds the same default bindings")
+    h:assert_eq(generic.keys, with_table.keys, model.name .. ": the generic path finds the same keys")
+    h:assert_eq(generic.presets, with_table.presets, model.name .. ": the generic path offers the same EQ presets")
+    if model.pid == 0xc095 then
+      h:assert_eq({ generic.labels[9], generic.labels[10], generic.labels[11], generic.labels[12], generic.labels[13] },
+        { "Left Click", "Right Click", "Middle Click", "Back", "Button 5" },
+        "generic spy buttons name the standard slots and number the rest")
+    end
+    if model.pid == 0x0a78 then
+      local renamed = {}
+      for i, key in ipairs(with_table.controls) do
+        renamed[i] = key == "ranges:subwoofer_volume" and "ranges:bass_tone" or key
+      end
+      table.sort(renamed)
+      h:assert_eq(generic.controls, renamed, "G560: the table only renames the bass control")
+    else
+      h:assert_eq(generic.controls, with_table.controls, model.name .. ": the generic path finds the same controls")
+    end
+  end
+  local zones = { match = { vid = 0x046d, pid = 0xc0de, usage_page = 0xff00, usage = 1 }, transport = fake_transport(joined(
+    walk({ 0x0001, 0x8071 }),
+    { frame(2, 0x0a, { 0, 0, 2 }),
+      frame(2, 0x0a, { 0, 0, 0, 2, 1 }), frame(2, 0x0a, { 0, 0, 0, 1 }),
+      frame(2, 0x0a, { 1, 0, 0, 1, 1 }), frame(2, 0x0a, { 1, 0, 0, 1 }),
+      frame(2, 0x5a, {}) })) }
+  local zone_result = plugin().initialize(zones)
+  h:assert_eq({ zone_result.channels[1].name, zone_result.channels[2].name }, { "Logo", "Primary" },
+    "RGB_EFFECTS zones are named from their location")
+  log = original_log
+end
+
 return function(h)
   lighting_power_tests(h)
   receiver_pairing_tests(h)
@@ -1148,6 +1336,7 @@ return function(h)
   discovery_tests(h, report)
   catch_all_tests(h)
   identity_tests(h)
+  generic_path_tests(h, report)
 
   local dev = h:open({ reads = {
     report(0x10, 0xff, 0x00, 0x0a, { 2 }),             -- ROOT -> FEATURE_SET index
@@ -2207,37 +2396,8 @@ return function(h)
 
   -- G560 speaker: long-only HID++ 2.0 with the live feature table and replies.
   local function g560_dev()
-    local reads = {
-      report(0x11, 0xff, 0x00, 0x0a, { 1 }),
-      report(0x11, 0xff, 0x01, 0x0a, { 9 }),
-    }
-    for _, code in ipairs({ 0x0001, 0x0003, 0x0005, 0x8070, 0x8010, 0x8310, 0x8320, 0x8040, 0x8305 }) do
-      reads[#reads + 1] = report(0x11, 0xff, 0x01, 0x1a, { code >> 8, code & 0xff })
-    end
-    local name = "G560 Gaming Speaker"
-    reads[#reads + 1] = report(0x11, 0xff, 0x03, 0x0a, { #name })
-    for offset = 0, #name - 1, 16 do
-      reads[#reads + 1] = report(0x11, 0xff, 0x03, 0x1a, { name:byte(offset + 1, math.min(#name, offset + 16)) })
-    end
-    reads[#reads + 1] = report(0x11, 0xff, 0x03, 0x2a, { 14 })
-    reads[#reads + 1] = report(0x11, 0xff, 0x02, 0x0a, { 1, 0x5a, 0x0b, 0x12, 0x34, 0, 0x08, 0x0a, 0x78 })
-    reads[#reads + 1] = report(0x11, 0xff, 0x05, 0x0a, { 1 })
-    reads[#reads + 1] = report(0x11, 0xff, 0x04, 0x0a, { 4, 0, 3, 0, 5 })
-    for zone = 0, 3 do
-      reads[#reads + 1] = report(0x11, 0xff, 0x04, 0x1a, { zone, 0, zone + 1, 5 })
-      for slot, id in ipairs({ 0x00, 0x01, 0x03, 0x07, 0x0a }) do
-        reads[#reads + 1] = report(0x11, 0xff, 0x04, 0x2a, { zone, slot - 1, 0, id })
-      end
-    end
-    reads[#reads + 1] = report(0x11, 0xff, 0x04, 0x8a, {})
-    reads[#reads + 1] = report(0x11, 0xff, 0x06, 0x0a, { 10, 26, 0, 0xec, 6 })
-    reads[#reads + 1] = report(0x11, 0xff, 0x06, 0x1a, { 0, 0, 32, 0, 64, 0, 125, 0, 250, 1, 244, 3, 232, 7, 208 })
-    reads[#reads + 1] = report(0x11, 0xff, 0x06, 0x1a, { 7, 15, 160, 31, 64, 62, 128 })
-    reads[#reads + 1] = report(0x11, 0xff, 0x06, 0x2a, {})
-    reads[#reads + 1] = report(0x11, 0xff, 0x09, 0x0a, { 50 })
-    reads[#reads + 1] = report(0x11, 0xff, 0x08, 0x0a, { 0, 100, 4, 0 })
-    reads[#reads + 1] = report(0x11, 0xff, 0x08, 0x1a, { 0, 50 })
-    return h:open({ pid = 0x0a78, usage_page = 0xff43, usage = 0x0202, refused_report_ids = { 0x10 }, reads = reads })
+    return h:open({ pid = 0x0a78, usage_page = 0xff43, usage = 0x0202, refused_report_ids = { 0x10 },
+      reads = g560_reads(report) })
   end
   local g560 = g560_dev()
   h:assert(g560:initialize(), "G560 initializes through the standard HID++ path")

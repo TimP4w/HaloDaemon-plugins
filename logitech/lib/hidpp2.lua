@@ -414,6 +414,7 @@ local profiles = halod.require("lib.hidpp2.profiles")()
 local device_profile = profiles.device_profile
 local keyboard_with_remap = profiles.keyboard_with_remap
 local discovered_keyboard = profiles.discovered_keyboard
+local onboard_defaults = profiles.onboard_defaults
 local function has(features, code) return features[code] ~= nil end
 
 local VOLTAGE_CURVE = {
@@ -629,7 +630,7 @@ local function equalizer_read(dev)
     bands[#bands + 1] = { index = i - 1, label = label, min = min, max = max, step = 1, value = value }
   end
   local presets, selected = {{ id = "custom", label = "Custom", is_custom = true, is_firmware = false }}, 0
-  for _, preset in ipairs(dev.profile.eq_presets or {}) do
+  for _, preset in ipairs(dev.profile.eq_presets or profiles.eq_presets(freqs)) do
     if #preset.bands == count then
       presets[#presets + 1] = { id = preset.id, label = preset.label, is_custom = false,
         is_firmware = false, bands = preset.bands }
@@ -892,7 +893,8 @@ local function describe_device(dev)
   if #buttons > 0 then
     local exposed, defaults = {}, {}
     for _, button in ipairs(buttons) do exposed[button.cid] = true end
-    for _, mapping in ipairs(profile.defaults or {}) do
+    local spy_profile = dev.remap.backend == "spy" and dev.onboard and dev.onboard.profile
+    for _, mapping in ipairs(profile.defaults or onboard_defaults(spy_profile, buttons)) do
       if exposed[mapping.cid] then defaults[#defaults + 1] = mapping end
     end
     -- Firmware ignores per-control divert while a mouse is in onboard mode;
@@ -911,7 +913,7 @@ local function describe_device(dev)
   if has(features, RGB_EFFECTS) then
     local count = request(dev, devnum, features[RGB_EFFECTS], 0x00, bytes(0xff, 0xff, 0)):byte(3) or 0
     if count > 0 then
-      local static_slots, effect_slots = rgb_static_slots(dev, features[RGB_EFFECTS], count)
+      local static_slots, effect_slots, locations = rgb_static_slots(dev, features[RGB_EFFECTS], count)
       local led_ids = has(features, PER_KEY_LIGHTING_V2)
         and discover_per_key_ids(dev, features[PER_KEY_LIGHTING_V2], profile.led_order) or {}
       local wire = #led_ids > 0 and "per_key" or "rgb_effects"
@@ -923,7 +925,8 @@ local function describe_device(dev)
         result.channels[1] = per_key_channel(led_ids)
       else
         for zone = 0, count - 1 do result.channels[#result.channels + 1] = {
-          id = "zone_" .. zone, name = "Zone " .. (zone + 1), topology = "linear", led_count = 1 } end
+          id = "zone_" .. zone, name = lighting.zone_name(dev, locations[zone]) or ("Zone " .. (zone + 1)),
+          topology = "linear", led_count = 1 } end
       end
       -- The firmware's own signature animation lives in the onboard profile's
       -- LED records, not in the RGB_EFFECTS table.

@@ -14,6 +14,50 @@ local G502_HERO_BUTTONS = {
   [12] = "G4", [13] = "G5", [14] = "Thumb Trigger", [15] = "G7", [16] = "G8",
 }
 
+local TEN_BAND_PRESETS = {
+  { id = "flat", label = "Flat", bands = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 } },
+  { id = "fps", label = "FPS", bands = { 0, 0, -6, -5, -3, -2, -3, -3, -5, -6 } },
+  { id = "moba", label = "MOBA", bands = { 0, -10, -11, 0, -2, -5, -3, -17, -3, 0 } },
+  { id = "bass_boost", label = "Bass Boost", bands = { 0, 0, 0, 0, 0, -3, -4, -5, -6, -6 } },
+  { id = "cinematic", label = "Cinematic", bands = { -3, -4, -5, -6, -6, -5, -6, 0, 0, 0 } },
+  { id = "communications", label = "Communications", bands = { 0, -1, -1, 2, 4, 4, 4, 4, 2, 1 } },
+}
+local EQ_PRESETS = {
+  { freqs = { 32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000 }, presets = TEN_BAND_PRESETS },
+}
+
+local function eq_presets(freqs)
+  for _, set in ipairs(EQ_PRESETS) do
+    if #set.freqs == #freqs then
+      local same = true
+      for i, hz in ipairs(set.freqs) do if freqs[i] ~= hz then same = false; break end end
+      if same then return set.presets end
+    end
+  end
+  return {}
+end
+
+local SPECIAL_ACTIONS = {
+  [0x03] = function() return { type = "dpi_cycle", direction = "up" } end,
+  [0x04] = function() return { type = "dpi_cycle", direction = "down" } end,
+  [0x07] = function(p)
+    local dpi = p.dpi[p.dpi_shift + 1]
+    return dpi and { type = "momentary_dpi", dpi = dpi } or nil
+  end,
+}
+
+local function onboard_defaults(p, buttons)
+  local out = {}
+  if not p then return out end
+  for _, button in ipairs(buttons) do
+    local binding = p.buttons[((button.cid - 1) ~ 8) + 1]
+    local action = binding and binding.kind == "special" and SPECIAL_ACTIONS[binding.code]
+    local base = action and action(p)
+    if base then out[#out + 1] = { cid = button.cid, base = base, shifted = { type = "native" } } end
+  end
+  return out
+end
+
 local function device_profile(dev)
   local pid, wpid = dev.match.pid, dev.match.wpid
   if pid == 0xc095 or wpid == 0x4099 then
@@ -60,14 +104,7 @@ local function device_profile(dev)
       zone_names = { [0] = "Left Secondary", [1] = "Right Secondary", [2] = "Left Primary", [3] = "Right Primary" },
       bass_key = "subwoofer_volume", bass_label = "Subwoofer Volume",
       brightness_levels = { 0, 25, 50, 100 },
-      eq_presets = {
-        { id = "flat", label = "Flat", bands = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 } },
-        { id = "fps", label = "FPS", bands = { 0, 0, -6, -5, -3, -2, -3, -3, -5, -6 } },
-        { id = "moba", label = "MOBA", bands = { 0, -10, -11, 0, -2, -5, -3, -17, -3, 0 } },
-        { id = "bass_boost", label = "Bass Boost", bands = { 0, 0, 0, 0, 0, -3, -4, -5, -6, -6 } },
-        { id = "cinematic", label = "Cinematic", bands = { -3, -4, -5, -6, -6, -5, -6, 0, 0, 0 } },
-        { id = "communications", label = "Communications", bands = { 0, -1, -1, 2, 4, 4, 4, 4, 2, 1 } },
-      } }
+      eq_presets = TEN_BAND_PRESETS }
   end
   return {}
 end
@@ -185,6 +222,8 @@ end
 
 return {
   device_profile = device_profile,
+  eq_presets = eq_presets,
+  onboard_defaults = onboard_defaults,
   bind_gkeys_to_function_row = bind_gkeys_to_function_row,
   keyboard_with_remap = keyboard_with_remap,
   discovered_keyboard = discovered_keyboard,

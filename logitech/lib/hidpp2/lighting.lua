@@ -177,9 +177,10 @@ end
 -- Returns the static slot per zone (1-based) and, per zone id, a map of
 -- firmware effect id -> slot.
 local function rgb_static_slots(dev, index, count)
-  local slots, effect_slots = {}, {}
+  local slots, effect_slots, locations = {}, {}, {}
   for zone = 0, count - 1 do
     local info = request(dev, dev.hidpp.devnum, index, 0x00, bytes(zone, 0xff, 0))
+    locations[zone] = ((info:byte(3) or 0) << 8) | (info:byte(4) or 0)
     local effect_count, static = info:byte(5) or 0, 0
     effect_slots[zone] = {}
     for slot = 0, effect_count - 1 do
@@ -190,7 +191,7 @@ local function rgb_static_slots(dev, index, count)
     end
     slots[zone + 1] = static
   end
-  return slots, effect_slots
+  return slots, effect_slots, locations
 end
 
 local COLOR_ZONE_NAMES = {
@@ -198,6 +199,12 @@ local COLOR_ZONE_NAMES = {
   [5] = "Combined", [6] = "Primary 1", [7] = "Primary 2", [8] = "Primary 3",
   [9] = "Primary 4", [10] = "Primary 5", [11] = "Primary 6",
 }
+
+local function zone_name(dev, location)
+  local name = COLOR_ZONE_NAMES[location]
+  if not name and location ~= 0 then unknown_value(dev, "LED zone location", location) end
+  return name
+end
 
 -- Returns channels, the static slot per zone (1-based) and, per zone id, a
 -- map of firmware effect id -> slot.
@@ -471,6 +478,7 @@ return {
   static_record = static_record,
   discover_per_key_ids = discover_per_key_ids,
   rgb_static_slots = rgb_static_slots,
+  zone_name = zone_name,
   color_led_zones = color_led_zones,
   write_per_key_frame = write_per_key_frame,
   write_per_key_pairs = write_per_key_pairs,
