@@ -222,7 +222,7 @@ Each device needs `vendor`, `model`, and exactly one nested `match` entry.
 
 | Match | Main fields |
 |---|---|
-| `hid` | `vid`, `pid` or `pids`; optional `usage_page`, `usage`, `interface`, `max_bytes_per_sec` |
+| `hid` | `vid`, `pid` or `pids`; optional `usage_page`, `usage`, `interface`, `max_bytes_per_sec`, `event_report_ids` |
 | `usb` | `vid` and `pid` (or `pids`); optional `interface` (default `0`), `serial`, `max_bytes_per_sec` |
 | `smbus` | `bus`, `addresses`; optional `extra_addresses`, `pre_scan`, `probe`, `pci_match`, `max_bytes_per_sec` |
 | `command` | Exact executable name |
@@ -231,6 +231,27 @@ Each device needs `vendor`, `model`, and exactly one nested `match` entry.
 
 Use `hid: { any: true }` only when matching every HID device is intentional.
 Do not combine `any: true` with VID/PID fields.
+
+A `hid` match without `pid`/`pids` matches every product of that `vid`,
+narrowed by `usage_page`/`usage` when given. A node whose OS reports a zero
+usage page or usage passes that filter. Catalog recommendations use only
+entries with product IDs.
+
+A node goes to the entry that names its product ID before any vendor-wide
+entry, across all enabled plugins and regardless of load or declaration order;
+among entries of the same kind, plugins are tried in load order and a plugin's
+entries in declaration order. When several HID collections of one device match,
+the collection matched by an entry naming the product ID is the one opened. A
+plugin that rejected the node with `{ ok = false, retry = false }` is skipped
+and the node goes to the next matching plugin. `dev.match.vendor_wide` tells the
+plugin which kind of entry matched.
+
+`event_report_ids` lists the input report IDs (the first byte of each report)
+the plugin receives. Every other input report on that node is dropped before it
+reaches `event()`, any read method, or the log, and `get_input_report` refuses
+other IDs. Declare it whenever the node can also carry user input, such as a
+Bluetooth keyboard whose single node carries both typing and vendor reports.
+Without it, every input report reaches the plugin. An empty list is rejected.
 
 SMBus `bus` is `chipset` or `gpu`. `probe` is `quick`, `read_byte`, or `none`.
 A GPU match also needs at least one `pci_match` entry.
@@ -273,6 +294,9 @@ the plugin declares.
 package only when the major version matches its own and the minor version is
 not newer. Publication keeps the newest version of each package for every
 `api` value it has used, so an older HaloDaemon still finds a compatible build.
+
+The current host API is `1.1`. Features marked "API 1.1" in the
+[Lua API reference](lua-api.md) need `api: "1.1"`.
 
 Raise the minor version when the package starts using a host feature added in
 that minor release. A major version changes only when HaloDaemon breaks the Lua
@@ -339,7 +363,8 @@ transports:
 `report_size: 0` means raw writes with no padding. A companion is a second HID
 collection on the same physical device. `udev_vendor_wide: true` makes the
 generated Linux udev rules grant every hidraw node of each declared HID vendor
-ID, not only the listed product IDs; device matching is unchanged.
+ID, not only the listed product IDs, over USB and over Bluetooth (matched by the
+kernel HID device name `0005:<VID>:*`); device matching is unchanged.
 
 ### USB
 

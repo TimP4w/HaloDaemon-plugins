@@ -16,6 +16,7 @@ local DIRECT = 0xff
 local SW_ID = 0x0a
 
 local FEATURE_SET = 0x0001
+local DEVICE_INFORMATION = 0x0003
 local DEVICE_NAME = 0x0005
 local DEVICE_FRIENDLY_NAME = 0x0007
 
@@ -41,10 +42,57 @@ local SIDETONE = 0x8300
 local EQUALIZER = 0x8310
 local BASS_TONE = 0x8305
 local HIRES_WHEEL = 0x2121
-local K375S_FN_INVERSION = 0x40a3
 local BRIGHTNESS_CONTROL = 0x8040
+-- The G560 reports four brightness steps but accepts only these levels.
+local BRIGHTNESS_LEVELS = { [0x0a78] = { 0, 25, 50, 100 } }
+local BATTERY_STATUS = 0x1000
+local EXTENDED_DPI = 0x2202
+local PERSISTENT_REMAP = 0x1c00
+local SOLAR_DASHBOARD = 0x4301
+
+local SYNTHETIC = {
+  wheel = { left = 0xf001, right = 0xf002, tap = 0xf003 },
+  gesture = { up = 0xf011, down = 0xf012, left = 0xf013, right = 0xf014, tap = 0xf015 },
+}
+local function is_synthetic(cid) return cid >= 0xf000 end
+local solar
 
 local function bytes(...) return string.char(...) end
+
+local function unknown_value(dev, what, value)
+  dev.unknown_values = dev.unknown_values or {}
+  local key = what .. "=" .. value
+  if dev.unknown_values[key] then return end
+  dev.unknown_values[key] = true
+  local devnum = dev.hidpp and dev.hidpp.devnum or tonumber(dev.match and dev.match.key) or DIRECT
+  log(string.format("logitech: device 0x%02x reported unknown %s 0x%02x", devnum, what, value))
+end
+
+local function known(dev, what, names, value, fallback)
+  local name = names[value]
+  if name ~= nil then return name end
+  unknown_value(dev, what, value)
+  return fallback
+end
+
+local REPORT_SIZES = { [SHORT] = 7, [LONG] = 20 }
+
+local function hidpp_report(report)
+  local size = REPORT_SIZES[report:byte(1)]
+  return size ~= nil and #report >= size
+end
+
+local RECEIVER_TABLE = halod.require("lib.receivers")
+local MAX_SLOTS = RECEIVER_TABLE.max_slots
+
+local function slot_number(devnum) return devnum >= 1 and devnum <= MAX_SLOTS end
+
+local function sender(dev, report)
+  local devnum = report:byte(2)
+  -- Bluetooth devices answer a request sent to 0xff with device number 0x00.
+  if devnum == 0x00 and dev.direct_link then return DIRECT end
+  return devnum
+end
 
 local function packet(devnum, sub_id, address, payload, long)
   local size, report = long and 20 or 7, long and LONG or SHORT
@@ -76,6 +124,11 @@ local MAX_EMPTY_WINDOWS = 4
 -- normal empty-window allowance; profile-management calls wait these out.
 local PATIENT_BUDGET_MS = 4000
 local PATIENT_EMPTY_WINDOWS = 100
+-- A device reached without a receiver can sit behind a Bluetooth link that
+-- drops reports, so each request and the whole initialize probe wait longer.
+local DIRECT_BUDGET_MS = 5000
+local DIRECT_EMPTY_WINDOWS = 20
+local PROBE_BUDGET_MS = 25000
 
 -- The two error classes share one code space with different meanings: a 0x8f
 -- reply is the receiver's own HID++ 1.0 verdict on the relayed request (the
@@ -108,9 +161,14 @@ end
 -- the two messages raised here, so no caller matches error text itself.
 local UNANSWERED = "HID++ response did not arrive"
 local ASLEEP = "HID++ device asleep (zeroed reply)"
+local RELAYED = "HID++ reply came from a receiver slot"
 
 local function unanswered(err)
   return tostring(err):find(UNANSWERED, 1, true) ~= nil
+end
+
+local function relayed(err)
+  return tostring(err):find(RELAYED, 1, true) ~= nil
 end
 
 -- A sleeping slot either answers nothing or lets the receiver answer with a
@@ -127,39 +185,65 @@ local function hidpp_error(err)
   if code then return tonumber(code, 16), source == "receiver" end
 end
 
+local function retrying(attempts, retryable)
+  return function(fn, ...)
+    local last_error
+    for _ = 1, attempts do
+      local ok, value = pcall(fn, ...)
+      if ok then return value end
+      if not retryable(value) then error(value, 0) end
+      last_error = value
+    end
+    error(last_error, 0)
+  end
+end
+
 -- Repeats a request the device left unanswered. A late reply to an earlier
 -- attempt carries the same devnum, feature index, function and software id,
 -- so it satisfies the repeat.
-local function retry(fn, ...)
-  local last_error
-  for _ = 1, 3 do
-    local ok, value = pcall(fn, ...)
-    if ok then return value end
-    if not unreachable(value) then error(value, 0) end
-    last_error = value
-  end
-  error(last_error, 0)
+local retry = retrying(3, unreachable)
+
+local MAX_REPORT_BYTES = 64
+
+local function selected(reply, selector)
+  if selector == nil then return true end
+  if type(selector) == "function" then return selector(reply) end
+  return reply:byte(5) == selector
 end
 
 local function dispatch(dev, devnum, sub, address, selector, patient)
-  local deadline = halod.monotonic_ms() + (patient and PATIENT_BUDGET_MS or DISPATCH_BUDGET_MS)
+  local budget = patient and PATIENT_BUDGET_MS or DISPATCH_BUDGET_MS
   local max_empty = patient and PATIENT_EMPTY_WINDOWS or MAX_EMPTY_WINDOWS
+  if dev.direct_link and dev.hidpp_answered then
+    budget, max_empty = math.max(budget, DIRECT_BUDGET_MS), math.max(max_empty, DIRECT_EMPTY_WINDOWS)
+  end
+  local deadline = halod.monotonic_ms() + budget
+  if dev.probe_deadline then deadline = math.min(deadline, dev.probe_deadline) end
   local empties = 0
   while halod.monotonic_ms() < deadline do
-    local reply = dev.transport:read_any(20)
-    if #reply < 4 then
+    local reply = dev.transport:read_any(MAX_REPORT_BYTES)
+    if #reply == 0 then
       empties = empties + 1
       if empties >= max_empty then break end
+    elseif not hidpp_report(reply) then
+      dev.transport:defer_event(reply)
     else
       empties = 0
-      local rsub = reply:byte(3)
-      if reply:byte(2) ~= devnum then
+      local rdev, rsub = sender(dev, reply), reply:byte(3)
+      local failed = rsub == 0x8f or rsub == 0xff
+      local answers = failed and reply:byte(4) == sub and reply:byte(5) == address
+        or not failed and rsub == sub and reply:byte(4) == address
+      if rdev ~= devnum then
+        if answers and dev.direct_link and slot_number(rdev) then error(RELAYED) end
         dev.transport:defer_event(reply)
-      elseif rsub == 0x8f or rsub == 0xff then
-        if reply:byte(4) == sub and reply:byte(5) == address then error_response(reply) end
+      elseif failed then
+        if answers then
+          if rsub == 0xff then dev.hidpp_answered = true end
+          error_response(reply)
+        end
         dev.transport:defer_event(reply)
-      elseif rsub == sub and reply:byte(4) == address
-          and (selector == nil or reply:byte(5) == selector) then
+      elseif answers and selected(reply, selector) then
+        dev.hidpp_answered = true
         return reply:sub(5)
       else
         dev.transport:defer_event(reply)
@@ -169,25 +253,19 @@ local function dispatch(dev, devnum, sub, address, selector, patient)
   error(UNANSWERED)
 end
 
-local function request(dev, devnum, feature_index, func, args, patient)
+local function request(dev, devnum, feature_index, func, args, patient, accept)
   args = args or ""
   local long = dev.long_only or feature_index ~= 0 or #args > 3
   local address = func | SW_ID
-  if long then
-    send(dev, packet(devnum, feature_index, address, args, true))
-    return dispatch(dev, devnum, feature_index, address, nil, patient)
+  if not long and not pcall(send, dev, packet(devnum, feature_index, address, args, false)) then
+    dev.long_only, long = true, true
   end
-  -- A device without a short report refuses the write on most hosts; a host
-  -- that accepts it silently leaves the request unanswered, so it is repeated
-  -- as a long one before giving up.
-  if pcall(send, dev, packet(devnum, feature_index, address, args, false)) then
-    local ok, reply = pcall(dispatch, dev, devnum, feature_index, address, nil, patient)
-    if ok then return reply end
-    if not unanswered(reply) then error(reply, 0) end
-  end
-  dev.long_only = true
-  send(dev, packet(devnum, feature_index, address, args, true))
-  return dispatch(dev, devnum, feature_index, address, nil, patient)
+  if long then send(dev, packet(devnum, feature_index, address, args, true)) end
+  return dispatch(dev, devnum, feature_index, address, accept, patient)
+end
+
+local function long_only_collection(match)
+  return not match.key and match.usage_page == 0xff43 and match.usage == 0x0202
 end
 
 -- HID++ 1.0 receiver register read.  Register 0x2B5 is selected with sub-id
@@ -199,28 +277,26 @@ local hidpp1 = hidpp1_factory({
   bytes = bytes, packet = packet, send = send, dispatch = dispatch,
 })
 local v1_read, v1_write = hidpp1.read, hidpp1.write
+local bolt = halod.require("lib.bolt")({
+  bytes = bytes, packet = packet, send = send, dispatch = dispatch,
+  read = v1_read, write = v1_write, hidpp_error = hidpp_error,
+})
 
--- Receiver identity is transport metadata, not a special case of one device
--- PID. Keep the Solaar-compatible HID++ 1.x families here; Bolt and the old
--- EX100 use protocols this plugin does not implement.
-local RECEIVER_FAMILIES = {
-  { name = "Logitech Unifying Receiver", pids = { 0xc52b, 0xc532 } },
-  { name = "Logitech Nano Receiver", pids = { 0xc518, 0xc51a, 0xc51b, 0xc521, 0xc525, 0xc526,
-    0xc52e, 0xc52f, 0xc531, 0xc534, 0xc535, 0xc537 } },
-  { name = "Logitech LIGHTSPEED Receiver", pids = { 0xc539, 0xc53a, 0xc53d, 0xc53f, 0xc541,
-    0xc545, 0xc547, 0xc54d } },
-}
 local RECEIVERS = {}
-for _, family in ipairs(RECEIVER_FAMILIES) do
+for _, family in ipairs(RECEIVER_TABLE.families) do
   for _, pid in ipairs(family.pids) do
-    RECEIVERS[pid] = { name = family.name, max_slots = pid == 0xc534 and 2 or 6 }
+    RECEIVERS[pid] = { name = family.name, protocol = family.protocol,
+      max_slots = family.slots_by_pid and family.slots_by_pid[pid] or family.slots }
   end
 end
 
-local PAIRED_KINDS = { [1] = "keyboard", [2] = "mouse", [3] = "keyboard", [0x0d] = "headset" }
+local PAIRED_KINDS = { [0] = "other", [1] = "keyboard", [2] = "mouse", [3] = "keyboard", [4] = "other",
+  [7] = "other", [8] = "mouse", [9] = "mouse", [0x0a] = "other", [0x0b] = "other", [0x0c] = "other",
+  [0x0d] = "headset" }
 
-local function paired_device_type(kind)
-  return kind and PAIRED_KINDS[kind & 0x0f] or "other"
+local function paired_device_type(dev, kind)
+  if not kind then return "other" end
+  return known(dev, "paired device kind", PAIRED_KINDS, kind & 0x0f, "other")
 end
 
 local function feature_index(dev, devnum, code)
@@ -241,38 +317,106 @@ local function ping(dev, devnum)
   if (reply:byte(1) or 0) == 0 or reply:byte(3) ~= PING_DATA then error(ASLEEP) end
 end
 
+local FEATURE_ENTRY_ATTEMPTS = 4
+local retry_entry = retrying(FEATURE_ENTRY_ATTEMPTS, unanswered)
+
+local function feature_entry(dev, devnum, fs, entry, features)
+  local function answers_entry(reply)
+    local code = ((reply:byte(5) or 0) << 8) | (reply:byte(6) or 0)
+    return code == 0 or features[code] == nil or features[code] == entry
+  end
+  return retry_entry(request, dev, devnum, fs, 0x10, bytes(entry), false, answers_entry)
+end
+
 local function enumerate_features(dev, devnum)
-  -- A sleeping receiver slot can get ROOT and parts of the walk answered
-  -- from the receiver's cache instead of the device, which would register a
-  -- capability-less device that nothing ever re-initializes. Prove the slot
-  -- is awake before trusting anything it enumerates; a direct device has no
-  -- relay in the path and fails hard on its own.
-  if devnum ~= DIRECT then ping(dev, devnum) end
   local fs = feature_index(dev, devnum, FEATURE_SET)
   -- A receiver answers ROOT for a sleeping slot with a zeroed record, not an
   -- error; accepting it would publish a capability-less device.
   if not fs then error(ASLEEP) end
   local count = request(dev, devnum, fs, 0x00):byte(1) or 0
   local features = { [0] = 0, [FEATURE_SET] = fs }
+  local versions = {}
   local discovered = 0
   for i = 1, count do
-    local reply = request(dev, devnum, fs, 0x10, bytes(i))
+    local reply = feature_entry(dev, devnum, fs, i, features)
     local high, low = reply:byte(1), reply:byte(2)
     if high and low then
       local code = (high << 8) | low
-      if code ~= 0 then features[code] = i; discovered = discovered + 1 end
+      if code ~= 0 then
+        features[code], versions[code] = i, reply:byte(4) or 0
+        discovered = discovered + 1
+      end
     end
   end
   -- ROOT can be answered from the receiver's pairing cache while the slot
   -- itself is still unreachable, so the zeroed record moves to the count or
   -- the ids. A device that enumerates nothing is asleep, not featureless.
   if discovered == 0 then error(ASLEEP) end
-  return features
+  return { features = features, versions = versions }
+end
+
+local function feature_version_at_least(dev, code, version)
+  local versions = dev.hidpp and dev.hidpp.versions
+  return versions ~= nil and versions[code] ~= nil and versions[code] >= version
+end
+
+local function unit_id(info)
+  local a, b, c, d = info:byte(2, 5)
+  if not d then return nil end
+  local id = string.format("%02X%02X%02X%02X", a, b, c, d)
+  return id ~= "00000000" and id ~= "FFFFFFFF" and id or nil
+end
+
+-- Feature tables by unit ID. Receiver children share their root's VM, so a
+-- child that sleeps and wakes is re-initialized against this cache.
+local known_tables = {}
+
+local function cached_walk(dev, devnum)
+  if next(known_tables) == nil then return nil end
+  local index = feature_index(dev, devnum, DEVICE_INFORMATION)
+  if not index then return nil end
+  local info = request(dev, devnum, index, 0x00)
+  local walk = known_tables[unit_id(info) or ""]
+  if not walk or walk.features[DEVICE_INFORMATION] ~= index then return nil end
+  dev.device_info = info
+  return walk
+end
+
+local function discover(dev, devnum)
+  dev.device_info = nil
+  -- A sleeping receiver slot can get ROOT and parts of the walk answered
+  -- from the receiver's cache instead of the device, which would register a
+  -- capability-less device that nothing ever re-initializes. Prove the slot
+  -- is awake before trusting anything it enumerates; a direct device has no
+  -- relay in the path and fails hard on its own.
+  if devnum ~= DIRECT then ping(dev, devnum) end
+  return cached_walk(dev, devnum) or enumerate_features(dev, devnum)
+end
+
+local DEVICE_TYPES = { [0] = "keyboard", [1] = "other", [2] = "keyboard", [3] = "mouse", [4] = "mouse",
+  [5] = "mouse", [6] = "other", [7] = "dongle", [8] = "headset", [9] = "other", [10] = "other",
+  [11] = "other", [12] = "other", [13] = "other", [14] = "speaker", [15] = "other", [16] = "other",
+  [17] = "other", [18] = "other", [19] = "other" }
+
+local function optional_read(dev, devnum, index, func)
+  local ok, reply = pcall(request, dev, devnum, index, func)
+  if ok then return reply end
+  if unreachable(reply) then error(reply, 0) end
+end
+
+local function device_identity(dev, devnum, features)
+  local identity = {}
+  local type_reply = features[DEVICE_NAME] and optional_read(dev, devnum, features[DEVICE_NAME], 0x20)
+  if type_reply then identity.device_type = known(dev, "device type", DEVICE_TYPES, type_reply:byte(1) or 0) end
+  local index = features[DEVICE_INFORMATION]
+  local info = index and (dev.device_info or optional_read(dev, devnum, index, 0x00))
+  if info then identity.unit_id = unit_id(info) end
+  return identity
 end
 
 local function read_name(dev, devnum, features)
-  local index = features[DEVICE_FRIENDLY_NAME] or features[DEVICE_NAME]
-  local echoes_offset = features[DEVICE_FRIENDLY_NAME] ~= nil
+  local index = features[DEVICE_NAME] or features[DEVICE_FRIENDLY_NAME]
+  local echoes_offset = features[DEVICE_NAME] == nil
   if not index then return nil end
   local length = request(dev, devnum, index, 0x00):byte(1) or 0
   if length == 0 then return nil end
@@ -296,7 +440,33 @@ local function branded(reported)
 end
 
 local function receiver_children(dev)
-  return hidpp1.receiver_children(dev, branded, paired_device_type)
+  local function device_type(kind) return paired_device_type(dev, kind) end
+  if dev.receiver and dev.receiver.protocol == "bolt" then return bolt.children(dev, branded, device_type) end
+  return hidpp1.receiver_children(dev, branded, device_type)
+end
+
+local function announce_slots(dev)
+  send(dev, packet(DIRECT, 0x80, 0x02, bytes(0x02), false))
+  local deadline, empties = halod.monotonic_ms() + DISPATCH_BUDGET_MS, 0
+  while halod.monotonic_ms() < deadline and empties < MAX_EMPTY_WINDOWS do
+    local reply = dev.transport:read_any(MAX_REPORT_BYTES)
+    if #reply == 0 then
+      empties = empties + 1
+    elseif not hidpp_report(reply) then
+      dev.transport:defer_event(reply)
+    else
+      empties = 0
+      local devnum, sub = reply:byte(2), reply:byte(3)
+      if sub == 0x41 and slot_number(devnum) then
+        dev.slot_online[devnum] = ((reply:byte(5) or 0x40) & 0x40) == 0
+      elseif devnum == DIRECT and ((sub == 0x80 and reply:byte(4) == 0x02)
+          or (sub == 0x8f and reply:byte(4) == 0x80 and reply:byte(5) == 0x02)) then
+        return
+      else
+        dev.transport:defer_event(reply)
+      end
+    end
+  end
 end
 
 -- Receiver information (0x02B5 selector 0x03): bytes 2-5 serial, byte 7 the
@@ -304,13 +474,13 @@ end
 local function receiver_capacity(dev)
   local ok, info = pcall(v1_read, dev, DIRECT, 0x02b5, bytes(0x03))
   local slots = ok and info:byte(7) or 0
-  return slots >= 1 and slots <= 6 and slots or nil
+  return slot_number(slots) and slots or nil
 end
 
 local profiles = halod.require("lib.hidpp2.profiles")()
-local device_profile = profiles.device_profile
 local keyboard_with_remap = profiles.keyboard_with_remap
 local discovered_keyboard = profiles.discovered_keyboard
+local onboard_defaults = profiles.onboard_defaults
 local function has(features, code) return features[code] ~= nil end
 
 local VOLTAGE_CURVE = {
@@ -325,28 +495,74 @@ local function voltage_percent(mv)
   for i = 1, #VOLTAGE_CURVE - 1 do
     local high, low = VOLTAGE_CURVE[i], VOLTAGE_CURVE[i + 1]
     if mv <= high[2] and mv >= low[2] then
-      return math.floor(low[1] + (high[1] - low[1]) * (mv - low[2]) / (high[2] - low[2]))
+      local span = high[2] - low[2]
+      return low[1] + ((high[1] - low[1]) * (mv - low[2]) + span // 2) // span
     end
   end
   return 0
 end
 
+local UNIFIED_LEVELS = { [8] = 100, [4] = 50, [2] = 20, [1] = 5 }
+local BATTERY_STATES = { [0] = "discharging", [1] = "charging", [2] = "charging", [3] = "full",
+  [4] = "charging", [5] = "unknown", [6] = "unknown", [7] = "unknown" }
+local ADC_STATUS = { [0x01] = "discharging", [0x03] = "charging", [0x07] = "full" }
+local VOLTAGE_CHARGE_STATUS = { [0] = "charging", [1] = "full", [2] = "unknown" }
+
+local HIDPP10_LEVELS = { [0] = 0, [1] = 5, [3] = 20, [5] = 50, [7] = 100 }
+local HIDPP10_CHARGE = { [0x30] = "discharging", [0x50] = "charging", [0x90] = "full" }
+
+local function hidpp10_battery_register(dev, devnum)
+  for _, register in ipairs({ 0x0d, 0x07 }) do
+    local ok, err = pcall(v1_read, dev, devnum, register)
+    if ok then return register end
+    local code, receiver = hidpp_error(err)
+    if not receiver or code ~= 0x02 then error(err, 0) end
+  end
+end
+
+local function hidpp10_battery(dev)
+  local state = dev.hidpp10
+  if not state.battery then return nil end
+  local reply = v1_read(dev, state.devnum, state.battery)
+  if state.battery == 0x0d then
+    local percent, charge = reply:byte(1) or 0, (reply:byte(3) or 0) & 0xf0
+    if percent > 100 then unknown_value(dev, "battery percentage", percent); return nil end
+    return percent, known(dev, "battery charge state", HIDPP10_CHARGE, charge, "unknown")
+  end
+  local level, charging = reply:byte(1) or 0, reply:byte(2) or 0
+  local status = charging == 0 and "discharging" or (charging & 0x21) == 0x21 and "charging"
+    or (charging & 0x22) == 0x22 and "full" or nil
+  if not status then unknown_value(dev, "battery charging state", charging); status = "unknown" end
+  if status == "full" then return 100, status end
+  if level == 0 and status == "charging" then return nil end
+  local percent = known(dev, "battery level", HIDPP10_LEVELS, level)
+  if not percent then return nil end
+  return percent, status
+end
+
 local function battery_reading(dev)
+  if dev.hidpp10 then return hidpp10_battery(dev) end
   local state = dev.hidpp
   if not state then return nil end
   local features, devnum = state.features, state.devnum
+  if dev.solar and not features[UNIFIED_BATTERY] and not features[BATTERY_STATUS] then return solar.battery(dev) end
   local index = features[UNIFIED_BATTERY]
   if index then
     local reply = request(dev, devnum, index, 0x10)
     local level = reply:byte(1)
     if level then
-      if level == 0 then
-        level = ({ [8] = 100, [4] = 50, [2] = 20, [1] = 5 })[reply:byte(2)] or 0
-      end
-      local status = reply:byte(3) or 0
-      local charging = status == 1 or status == 2 or status == 4
-      return math.min(level, 100), status > 4 and "unknown" or (charging and "charging" or "discharging")
+      if level == 0 then level = known(dev, "battery level", UNIFIED_LEVELS, reply:byte(2) or 0, 0) end
+      return math.min(level, 100), known(dev, "battery status", BATTERY_STATES, reply:byte(3) or 0, "unknown")
     end
+  end
+  index = features[BATTERY_STATUS]
+  if index then
+    local reply = request(dev, devnum, index, 0x00)
+    local level = reply:byte(1) or 0
+    local status = known(dev, "battery status", BATTERY_STATES, reply:byte(3) or 0, "unknown")
+    if status == "full" then return 100, status end
+    if status ~= "discharging" and level == 0 then return nil end
+    return math.min(level, 100), status
   end
   index = features[ADC_MEASUREMENT] or features[BATTERY_VOLTAGE]
   if not index then return nil end
@@ -358,37 +574,40 @@ local function battery_reading(dev)
   if mv == 0 then return nil end -- headset asleep
   local flags = reply:byte(3) or 0
   if adc and (flags & 0x01) == 0 then return nil end
-  local charging = adc and (flags & 0x02) ~= 0 or not adc and (flags & 0x80) ~= 0
-  return voltage_percent(mv), charging and "charging" or "discharging"
+  local status
+  if adc then
+    status = known(dev, "battery flags", ADC_STATUS, flags, "unknown")
+  elseif (flags & 0x80) == 0 then
+    status = "discharging"
+  else
+    status = known(dev, "battery charge status", VOLTAGE_CHARGE_STATUS, flags & 0x07, "unknown")
+  end
+  return voltage_percent(mv), status
 end
 
 local function dpi_list(dev, index)
-  local raw = {}
-  for chunk = 0, 15 do
-    local reply = request(dev, dev.hidpp.devnum, index, 0x10, bytes(0, 0, chunk))
-    -- HID++ returns a sensor byte before the list bytes.
-    local payload = reply:sub(2)
-    raw[#raw + 1] = payload
-    local terminated = false
-    for i = 1, #payload - 1, 2 do
-      if payload:byte(i) == 0 and payload:byte(i + 1) == 0 then terminated = true; break end
-    end
-    if terminated then break end
-  end
-  raw = table.concat(raw)
-  local out, i = {}, 1
+  local reply = request(dev, dev.hidpp.devnum, index, 0x10, bytes(0))
+  if reply:byte(1) ~= 0 then return {} end
+  local raw, values, i = reply:sub(2, 15), {}, 1
   while i + 1 <= #raw do
     local value = (raw:byte(i) << 8) | raw:byte(i + 1)
     if value == 0 then break end
-    if (value >> 13) == 7 and i + 3 <= #raw then
-      local step, last = value & 0x1fff, (raw:byte(i + 2) << 8) | raw:byte(i + 3)
-      if step == 0 or #out == 0 then break end
-      local current = out[#out] + step
-      while current <= last do out[#out + 1], current = current, current + step end
-      i = i + 4
+    if (value >> 13) == 7 then
+      local step = value & 0x1fff
+      if step == 0 or i + 3 > #raw or #values == 0 then return {} end
+      local last = (raw:byte(i + 2) << 8) | raw:byte(i + 3)
+      local current = values[#values] + step
+      if last < values[#values] then return {} end
+      while current < last do values[#values + 1], current = current, current + step end
+      values[#values + 1], i = last, i + 4
     else
-      out[#out + 1], i = value, i + 2
+      values[#values + 1], i = value, i + 2
     end
+  end
+  table.sort(values)
+  local out = {}
+  for _, value in ipairs(values) do
+    if value ~= out[#out] then out[#out + 1] = value end
   end
   return out
 end
@@ -412,13 +631,58 @@ local function send_feature_packets(dev, packets)
   end
 end
 
+local function notify(dev, code, func, args)
+  local state = assert(dev.hidpp, "HID++ not initialized")
+  local index = assert(state.features[code], "HID++ feature unavailable")
+  send(dev, packet(state.devnum, index, func | SW_ID, args, true))
+end
+
+local function confirm(what, requested, before, after)
+  if after == requested then return end
+  if type(requested) == "boolean" or after == before then error("the device kept the old " .. what, 0) end
+end
+
+local settings_api = {
+  bytes = bytes, feature = feature, notify = notify, confirm = confirm, unknown_value = unknown_value,
+  known = known, unreachable = unreachable, version_at_least = feature_version_at_least,
+  sender = sender, synthetic = SYNTHETIC,
+}
+local pointer = halod.require("lib.hidpp2.pointer")(settings_api)
+solar = halod.require("lib.hidpp2.solar")(settings_api)
+local SETTINGS = {}
+for _, module in ipairs({ halod.require("lib.hidpp2.wheel")(settings_api), pointer,
+    halod.require("lib.hidpp2.hosts")(settings_api), halod.require("lib.hidpp2.keyboard")(settings_api),
+    halod.require("lib.hidpp2.haptics")(settings_api), halod.require("lib.hidpp2.leds")(settings_api),
+    halod.require("lib.hidpp2.illumination")(settings_api), halod.require("lib.hidpp2.gestures")(settings_api),
+    solar }) do
+  for _, setting in ipairs(module.settings) do SETTINGS[#SETTINGS + 1] = setting end
+end
+
+local function probe_settings(dev, declare)
+  dev.setting_handlers = {}
+  local function handle(key, fn) dev.setting_handlers[key] = fn end
+  for _, setting in ipairs(SETTINGS) do
+    if setting.probe then
+      local ok, err = pcall(setting.probe, dev, declare, handle)
+      if not ok then
+        if unreachable(err) then error(err, 0) end
+        log("logitech: setting probe failed: " .. tostring(err), "debug")
+      end
+    end
+  end
+end
+
+local function setting_handler(dev, key)
+  return dev.setting_handlers and dev.setting_handlers[key]
+end
+
 local pm = halod.require("lib.hidpp2.profile_mgmt")({
   bytes = bytes, feature = patient_feature, feature_id = PROFILE_MANAGEMENT,
   hidpp_error = hidpp_error,
 })
 local lighting = halod.require("lib.hidpp2.lighting")({
   bytes = bytes, packet = packet, request = request, feature = feature,
-  send_feature_packets = send_feature_packets, sw_id = SW_ID, retry = retry,
+  send_feature_packets = send_feature_packets, sw_id = SW_ID, retry = retry, known = known, sender = sender,
   rgb_effects = RGB_EFFECTS, color_led_effects = COLOR_LED_EFFECTS,
   per_key_lighting_v2 = PER_KEY_LIGHTING_V2,
   profile_management = PROFILE_MANAGEMENT, pm = pm,
@@ -433,10 +697,24 @@ local write_per_key_pairs = lighting.write_per_key_pairs
 local write_rgb_zone = lighting.write_rgb_zone
 local restore_rgb_control = lighting.restore_rgb_control
 local profile_managed = lighting.profile_managed
+local KEYBOARD_COUNTRIES = { [1] = "u_s", [13] = "c_h", [14] = "i_t" }
+
 local function keyboard_layout(dev)
   if not dev.hidpp.features[KEYBOARD_LAYOUT_2] then return "unknown" end
-  local country = feature(dev, KEYBOARD_LAYOUT_2, 0x00):byte(1)
-  return ({ [1] = "u_s", [13] = "c_h", [14] = "i_t" })[country] or "unknown"
+  return known(dev, "keyboard country", KEYBOARD_COUNTRIES, feature(dev, KEYBOARD_LAYOUT_2, 0x00):byte(1) or 0,
+    "unknown")
+end
+
+local function current_report_rate(dev, index, ext)
+  local devnum = dev.hidpp.devnum
+  local connection = ext and bytes(devnum == DIRECT and 0 or 1) or nil
+  return request(dev, devnum, index, ext and 0x20 or 0x10, connection):byte(1)
+end
+
+local function selected_report_rate(dev, rates)
+  for i, option in ipairs(rates.options) do if option.wire == rates.current then return i - 1 end end
+  unknown_value(dev, "report rate", rates.current or 0)
+  return 0
 end
 
 local function report_rates(dev)
@@ -445,7 +723,7 @@ local function report_rates(dev)
   if not index then index, ext = state.features[REPORT_RATE], false end
   if not index then return nil end
   local flags_reply = request(dev, state.devnum, index, ext and 0x10 or 0x00)
-  local current = request(dev, state.devnum, index, ext and 0x20 or 0x10):byte(1)
+  local current = current_report_rate(dev, index, ext)
   local flags = ext and (((flags_reply:byte(1) or 0) << 8) | (flags_reply:byte(2) or 0)) or (flags_reply:byte(1) or 0)
   local labels = { "8ms", "4ms", "2ms", "1ms", "500µs", "250µs", "125µs" }
   local options = {}
@@ -470,8 +748,7 @@ local function equalizer_read(dev)
   local span, raw_min, raw_max = info:byte(2) or 0, info:byte(4) or 0, info:byte(5) or 0
   local min = raw_min >= 0x80 and raw_min - 0x100 or raw_min
   local max = raw_max >= 0x80 and raw_max - 0x100 or raw_max
-  if min == 0 then min = -span end
-  if max == 0 then max = span end
+  if min == 0 and max == 0 then min, max = -span, span end
   local freqs = {}
   for start = 0, count - 1, 7 do
     local reply = feature(dev, EQUALIZER, 0x10, bytes(start))
@@ -496,7 +773,7 @@ local function equalizer_read(dev)
     bands[#bands + 1] = { index = i - 1, label = label, min = min, max = max, step = 1, value = value }
   end
   local presets, selected = {{ id = "custom", label = "Custom", is_custom = true, is_firmware = false }}, 0
-  for _, preset in ipairs(dev.profile.eq_presets or {}) do
+  for _, preset in ipairs(profiles.eq_presets(freqs)) do
     if #preset.bands == count then
       presets[#presets + 1] = { id = preset.id, label = preset.label, is_custom = false,
         is_firmware = false, bands = preset.bands }
@@ -607,12 +884,14 @@ local onboard_status = onboard.status
 local restore_profile = onboard.restore_profile
 local set_signature = onboard.set_signature
 local remap = halod.require("lib.hidpp2.remap")({
-  bytes = bytes, request = request, feature = feature, direct = DIRECT,
-  reprog_controls_v4 = REPROG_CONTROLS_V4, gkey = GKEY,
+  bytes = bytes, request = request, feature = feature, direct = DIRECT, sender = sender,
+  spy_button = profiles.spy_button, spy_label = profiles.spy_label, reprog_controls_v4 = REPROG_CONTROLS_V4, gkey = GKEY,
   mouse_button_spy = MOUSE_BUTTON_SPY,
   full_key_customization = FULL_KEY_CUSTOMIZATION, control_list = CONTROL_LIST,
   fkc = fkc, write_fkc_presets = write_fkc_presets,
+  persistent_remap = PERSISTENT_REMAP, synthetic = SYNTHETIC, is_synthetic = is_synthetic, confirm = confirm,
 })
+SETTINGS[#SETTINGS + 1] = remap.setting
 local remap_buttons = remap.buttons
 local set_remap_mapping = remap.set_mapping
 local button_events = remap.events
@@ -639,6 +918,7 @@ local function signature_params(params, defaults)
 end
 
 local function set_sensor_dpi(dev, dpi)
+  if dev.extended_dpi then return pointer.extended_dpi.set(dev, dpi) end
   local index = dev.hidpp and dev.hidpp.features[ADJUSTABLE_DPI]
   if not index then error("ADJUSTABLE_DPI unavailable") end
   retry(request, dev, dev.hidpp.devnum, index, 0x30, bytes(0, (dpi >> 8) & 0xff, dpi & 0xff))
@@ -664,6 +944,24 @@ local function write_eq_bands(dev, values)
   for i = 1, eq.count do eq.result.bands[i].value = applied[i] end
 end
 
+local function hidpp10_device(err)
+  local code, receiver = hidpp_error(err)
+  return receiver and code == 0x01 and tostring(err):find("feature index 0x00", 1, true) ~= nil
+end
+
+local function describe_hidpp10(dev, devnum)
+  dev.hidpp10 = { devnum = devnum, battery = hidpp10_battery_register(dev, devnum) }
+  return { ok = true, model = dev.match.name or UNNAMED_DEVICE,
+    device_type = paired_device_type(dev, dev.match.kind),
+    capabilities = dev.hidpp10.battery and { "battery", "connection" } or { "connection" } }
+end
+
+local function declined(dev, reason)
+  log("logitech: " .. reason, "trace")
+  if dev.match.vendor_wide then return { ok = false, retry = false } end
+  return { ok = false }
+end
+
 local function describe_device(dev)
   -- Direct USB devices use 0xff. Receiver children are added through the
   -- controller-discovery path and carry their paired slot in dev.match.index.
@@ -676,22 +974,31 @@ local function describe_device(dev)
     local ok, flags = pcall(v1_read, dev, DIRECT, 0x0000)
     local f0, f1, f2 = 0, 0, 0
     if ok then f0, f1, f2 = flags:byte(1) or 0, flags:byte(2) or 0, flags:byte(3) or 0 end
-    v1_write(dev, DIRECT, 0x0000, bytes(f0, f1 | 0x09, f2), true)
-    dev.receiver = { name = dev.receiver.name,
-      max_slots = receiver_capacity(dev) or dev.receiver.max_slots }
-    return { ok = true, model = dev.receiver.name, capabilities = { "pairing" } }
+    if (f1 & 0x09) ~= 0x09 then v1_write(dev, DIRECT, 0x0000, bytes(f0, f1 | 0x09, f2), true) end
+    local family = dev.receiver
+    dev.receiver = { name = family.name, protocol = family.protocol,
+      max_slots = family.protocol ~= "bolt" and receiver_capacity(dev) or family.max_slots }
+    dev.slot_online = {}
+    pcall(announce_slots, dev)
+    return { ok = true, model = dev.receiver.name, device_type = "dongle", capabilities = { "pairing" } }
   end
   local devnum = tonumber(dev.match.key) or dev.match.index or DIRECT
   -- A cold direct device can take longer than one transport window to
   -- answer its first ROOT request.
-  local features = retry(enumerate_features, dev, devnum)
-  dev.hidpp = { devnum = devnum, features = features }
-  local profile = device_profile(dev)
-  dev.profile = profile
+  local found, walk = pcall(retry, discover, dev, devnum)
+  if not found then
+    if devnum ~= DIRECT and hidpp10_device(walk) then return describe_hidpp10(dev, devnum) end
+    error(walk, 0)
+  end
+  local features = walk.features
+  dev.hidpp = { devnum = devnum, features = features, versions = walk.versions }
   local layout
   local name = read_name(dev, devnum, features) or UNNAMED_DEVICE
+  local identity = device_identity(dev, devnum, features)
+  dev.hidpp.unit_id = identity.unit_id
+  if identity.unit_id then known_tables[identity.unit_id] = walk end
 
-  local result = { ok = true, model = name, capabilities = {},
+  local result = { ok = true, model = name, device_type = identity.device_type, capabilities = {},
     controls = { ranges = {}, choices = {}, booleans = {}, actions = {} } }
   local function capability(name) result.capabilities[#result.capabilities + 1] = name end
   -- Declares a range, choice or boolean control with its current value.
@@ -704,13 +1011,11 @@ local function describe_device(dev)
     end
   end
   local function per_key_channel(led_ids)
-    local keyboard, form_factor = discovered_keyboard(led_ids, profile)
+    local keyboard, form_factor = discovered_keyboard(led_ids)
     if keyboard then
       layout = keyboard_layout(dev)
       keyboard.detected_language = layout
-      if profile.gkeys_on_function_row or dev.remap.backend == "fkc" then
-        keyboard_with_remap(keyboard, dev.remap.backend, dev.remap.buttons)
-      end
+      keyboard_with_remap(keyboard, dev.remap.backend, dev.remap.buttons)
       result.keyboard = keyboard
       capability("keyboard_layout")
     end
@@ -732,12 +1037,21 @@ local function describe_device(dev)
     local state = pm.refresh(dev)
     if next(state.profiles) then capability("onboard_profiles") end
   end
+  local available, extended_dpi = {}, nil
   if has(features, ADJUSTABLE_DPI) then
-    local available = dpi_list(dev, features[ADJUSTABLE_DPI])
-    local current = request(dev, devnum, features[ADJUSTABLE_DPI], 0x20)
-    local dpi = #current >= 3 and ((current:byte(2) << 8) | current:byte(3))
-        or (#current >= 2 and ((current:byte(1) << 8) | current:byte(2))) or 0
-    if dpi == 0 and #current >= 5 then dpi = (current:byte(4) << 8) | current:byte(5) end
+    available = dpi_list(dev, features[ADJUSTABLE_DPI])
+  elseif has(features, EXTENDED_DPI) then
+    available, extended_dpi = pointer.extended_dpi.read(dev)
+    available = available or {}
+  end
+  if #available > 0 then
+    local dpi = extended_dpi
+    if not dpi then
+      local current = request(dev, devnum, features[ADJUSTABLE_DPI], 0x20)
+      dpi = #current >= 3 and ((current:byte(2) << 8) | current:byte(3))
+          or (#current >= 2 and ((current:byte(1) << 8) | current:byte(2))) or 0
+      if dpi == 0 and #current >= 5 then dpi = (current:byte(4) << 8) | current:byte(5) end
+    end
     local profile_steps = dev.onboard and dev.onboard.profile_steps or {}
     dev.software_dpi_steps = { table.unpack(#profile_steps > 0 and profile_steps or available) }
     dev.available_dpis, dev.current_dpi = available, dpi
@@ -750,32 +1064,19 @@ local function describe_device(dev)
     capability("dpi")
   end
   local buttons = remap_buttons(dev)
-  if #buttons > 0 then
-    local exposed, defaults = {}, {}
-    for _, button in ipairs(buttons) do exposed[button.cid] = true end
-    for _, mapping in ipairs(profile.defaults or {}) do
-      if exposed[mapping.cid] then defaults[#defaults + 1] = mapping end
-    end
-    -- Firmware ignores per-control divert while a mouse is in onboard mode;
-    -- remap only takes effect in host mode. See docs/hidpp2.md.
-    result.key_remap = { buttons = buttons, requires_host_mode = dev.onboard ~= nil,
-      default_mappings = defaults }
-    capability("key_remap")
-  end
   local rates = report_rates(dev)
   if rates and #rates.options > 0 then
     dev.report_rates = rates
-    local selected = 0
-    for i, option in ipairs(rates.options) do if option.wire == rates.current then selected = i - 1 end end
+    local selected = selected_report_rate(dev, rates)
     declare("choices", { key = "report_rate", label = "Report rate", options = rates.options,
       default = selected, category = "Performance" }, selected)
   end
   if has(features, RGB_EFFECTS) then
     local count = request(dev, devnum, features[RGB_EFFECTS], 0x00, bytes(0xff, 0xff, 0)):byte(3) or 0
     if count > 0 then
-      local static_slots, effect_slots = rgb_static_slots(dev, features[RGB_EFFECTS], count)
+      local static_slots, effect_slots, locations = rgb_static_slots(dev, features[RGB_EFFECTS], count)
       local led_ids = has(features, PER_KEY_LIGHTING_V2)
-        and discover_per_key_ids(dev, features[PER_KEY_LIGHTING_V2], profile.led_order) or {}
+        and discover_per_key_ids(dev, features[PER_KEY_LIGHTING_V2]) or {}
       local wire = #led_ids > 0 and "per_key" or "rgb_effects"
       local native, native_descriptors = resolve_native_effects(effect_slots)
       dev.lighting = { wire = wire, channels = count, static_slots = static_slots,
@@ -785,13 +1086,14 @@ local function describe_device(dev)
         result.channels[1] = per_key_channel(led_ids)
       else
         for zone = 0, count - 1 do result.channels[#result.channels + 1] = {
-          id = "zone_" .. zone, name = "Zone " .. (zone + 1), topology = "linear", led_count = 1 } end
+          id = "zone_" .. zone, name = lighting.zone_name(dev, locations[zone]) or ("Zone " .. (zone + 1)),
+          topology = "linear", led_count = 1 } end
       end
       -- The firmware's own signature animation lives in the onboard profile's
       -- LED records, not in the RGB_EFFECTS table.
       if dev.onboard and dev.onboard.signature_active then
         native_descriptors[#native_descriptors + 1] = {
-          id = "signature", name = profile.signature_name or "Signature",
+          id = "signature", name = "Signature",
           params = {{ id = "brightness", label = "Brightness",
             kind = { kind = "range", min = 1, max = 100, step = 1 }, default = 100 }},
         }
@@ -802,7 +1104,7 @@ local function describe_device(dev)
       if signature then
         local p = signature.params
         native_descriptors[#native_descriptors + 1] = {
-          id = "signature", name = profile.signature_name or "Signature",
+          id = "signature", name = "Signature",
           params = {
             { id = "color1", label = "Primary Color", kind = { kind = "color" },
               default = { r = p[1], g = p[2], b = p[3] } },
@@ -824,7 +1126,7 @@ local function describe_device(dev)
     local count = request(dev, devnum, features[COLOR_LED_EFFECTS], 0x00):byte(1) or 0
     if count > 0 then
       local channels, static_slots, effect_slots =
-        color_led_zones(dev, features[COLOR_LED_EFFECTS], count, profile.zone_names)
+        color_led_zones(dev, features[COLOR_LED_EFFECTS], count)
       local native, native_descriptors = resolve_native_effects(effect_slots)
       dev.lighting = { wire = "color_led", channels = count, static_slots = static_slots,
         effect_slots = effect_slots, native = native, led_ids = {} }
@@ -834,7 +1136,7 @@ local function describe_device(dev)
       capability("lighting")
     end
   elseif has(features, PER_KEY_LIGHTING_V2) then
-    local led_ids = discover_per_key_ids(dev, features[PER_KEY_LIGHTING_V2], profile.led_order)
+    local led_ids = discover_per_key_ids(dev, features[PER_KEY_LIGHTING_V2])
     if #led_ids > 0 then
       dev.lighting = { wire = "per_key", channels = 1, static_slots = { 0 }, led_ids = led_ids }
       result.channels = { per_key_channel(led_ids) }
@@ -849,9 +1151,8 @@ local function describe_device(dev)
   if has(features, EQUALIZER) then equalizer_read(dev); capability("equalizer") end
   if has(features, BASS_TONE) then
     local level = feature(dev, BASS_TONE, 0x00):byte(1) or 0
-    local key = profile.bass_key or "bass_tone"
-    dev.bass_key = key
-    declare("ranges", { key = key, label = profile.bass_label or "Bass", min = 0, max = 100, step = 1,
+    dev.bass_tone = true
+    declare("ranges", { key = "bass_tone", label = "Bass", min = 0, max = 100, step = 1,
       default = level, category = "Audio" }, level)
   end
   -- Only the audio products' vendor collection lacks a short report, so the
@@ -876,13 +1177,6 @@ local function describe_device(dev)
     declare("booleans", { key = "hires_resolution", label = "Scroll Wheel Resolution", category = "Scroll Wheel" })
     declare("booleans", { key = "hires_diversion", label = "Scroll Wheel Diversion", category = "Scroll Wheel" })
   end
-  if has(features, K375S_FN_INVERSION) then
-    -- Reply is [host, inverted, default, caps]; host 0 addresses the current host.
-    local current = feature(dev, K375S_FN_INVERSION, 0x00, bytes(0))
-    dev.fn_inversion = { value = (current:byte(2) or 0) ~= 0, writeable = true }
-    declare("booleans", { key = "fn_inversion", label = "Swap Fx Function", category = "Keyboard",
-      read_only = not dev.fn_inversion.writeable })
-  end
   if has(features, BRIGHTNESS_CONTROL) then
     local info = feature(dev, BRIGHTNESS_CONTROL, 0x00)
     local max = #info >= 2 and ((info:byte(1) << 8) | info:byte(2)) or 100
@@ -898,7 +1192,27 @@ local function describe_device(dev)
       declare("booleans", { key = "brightness_on", label = "Keyboard Brightness", category = "Keyboard" })
     end
   end
-  if has(features, UNIFIED_BATTERY) or has(features, ADC_MEASUREMENT) or has(features, BATTERY_VOLTAGE) then
+  probe_settings(dev, declare)
+  local remap_list = {}
+  for _, button in ipairs(buttons) do remap_list[#remap_list + 1] = button end
+  for _, setting in ipairs(SETTINGS) do
+    if setting.buttons then setting.buttons(dev, remap_list) end
+  end
+  if #remap_list > 0 then
+    local exposed, defaults = {}, {}
+    for _, button in ipairs(remap_list) do exposed[button.cid] = true end
+    local spy_profile = dev.remap.backend == "spy" and dev.onboard and dev.onboard.profile
+    for _, mapping in ipairs(onboard_defaults(spy_profile, buttons)) do
+      if exposed[mapping.cid] then defaults[#defaults + 1] = mapping end
+    end
+    -- Firmware ignores per-control divert while a mouse is in onboard mode;
+    -- remap only takes effect in host mode. See docs/hidpp2.md.
+    result.key_remap = { buttons = remap_list, requires_host_mode = dev.onboard ~= nil,
+      default_mappings = defaults }
+    capability("key_remap")
+  end
+  if has(features, UNIFIED_BATTERY) or has(features, BATTERY_STATUS) or has(features, ADC_MEASUREMENT)
+      or has(features, BATTERY_VOLTAGE) or has(features, SOLAR_DASHBOARD) then
     capability("battery")
   end
   if dev.match.key or has(features, WIRELESS_DEVICE_STATUS) then
@@ -908,10 +1222,19 @@ local function describe_device(dev)
       or #result.controls.booleans > 0 or #result.controls.actions > 0 then
     capability("controls")
   end
+  if dev.direct_link and #result.capabilities == 0 then
+    return declined(dev, "no supported HID++ 2.0 feature on this node")
+  end
   return result
 end
 
 local function release_on_close(dev)
+  for _, setting in ipairs(SETTINGS) do
+    if setting.close and dev.hidpp then
+      local ok, err = pcall(setting.close, dev)
+      if not ok then log("logitech: setting release failed: " .. tostring(err), "debug") end
+    end
+  end
   if not dev.lighting or dev.lighting.host == false then return end
   -- Host-owned LEDs stay dark without a host, e.g. at the login screen.
   if profile_managed(dev) then
@@ -921,24 +1244,97 @@ local function release_on_close(dev)
   end
 end
 
+local function pairing_command(dev, args)
+  local ok, err = pcall(v1_write, dev, DIRECT, 0x00b2, args, true)
+  if ok then return end
+  local code, receiver = hidpp_error(err)
+  if receiver and code == 0x05 then error("no free pairing slot on the receiver", 0) end
+  error(err, 0)
+end
+
+local function known_slot(dev, slot)
+  for _, child in ipairs(dev.pairing_children or {}) do
+    if child.index == slot then return true end
+  end
+  return false
+end
+
+local RESCAN_SETTLE_MS = 5000
+
+local function request_rescan(dev)
+  local now = halod.monotonic_ms()
+  if dev.rescan_requested_at and now - dev.rescan_requested_at < RESCAN_SETTLE_MS then return nil end
+  dev.rescan_requested_at = now
+  return true
+end
+
+local SETTING_BROADCASTS = {
+  [BATTERY_STATUS] = {
+    announced = function(report) return (report:byte(4) >> 4) == 0 end,
+    reread = function(dev)
+      if dev.hidpp.features[UNIFIED_BATTERY] then return false end
+      battery_reading(dev)
+      return true
+    end,
+  },
+  [EXT_REPORT_RATE] = {
+    announced = function(report) return (report:byte(4) >> 4) == 0 end,
+    reread = function(dev)
+      local rates = dev.report_rates
+      if not rates or not rates.ext then return false end
+      rates.current = current_report_rate(dev, rates.index, true)
+      return true
+    end,
+  },
+}
+
+for _, setting in ipairs(SETTINGS) do
+  for code, broadcast in pairs(setting.broadcasts or {}) do SETTING_BROADCASTS[code] = broadcast end
+end
+
+local function setting_changed(dev, report)
+  local state = dev.hidpp
+  if not state or sender(dev, report) ~= state.devnum then return nil end
+  for code, setting in pairs(SETTING_BROADCASTS) do
+    if state.features[code] == report:byte(3) then
+      if (report:byte(4) & 0x0f) == 0 and not setting.announced(report) then return nil end
+      local ok, changed = pcall(setting.reread, dev, report)
+      if not ok then log("logitech: setting re-read failed: " .. tostring(changed), "debug") end
+      return ok and changed and { state_changed = true } or nil
+    end
+  end
+end
+
+local BOLT_NOTIFICATIONS = { [0x4d] = true, [0x4f] = true, [0x53] = true, [0x54] = true }
+
+local function bolt_receiver(dev)
+  return dev.receiver ~= nil and dev.receiver.protocol == "bolt"
+end
+
+local function paired_type(dev)
+  return function(kind) return paired_device_type(dev, kind) end
+end
+
 callbacks = {
   event_source = function(event)
     local report = event.report
-    if #report < 4 then return false end
+    if not hidpp_report(report) then return false end
     local sub = report:byte(3)
     -- The low bit of byte 4 is data for HID++ 1.0 pairing-lock (0x4a),
     -- not a HID++ 2.0 software id. Route receiver lifecycle notifications
     -- before applying the reply filter or the lock-open event gets dropped.
     if sub == 0x4a or sub == 0x41 then return 0 end
+    if report:byte(2) == DIRECT and BOLT_NOTIFICATIONS[sub] then return 0 end
     -- Replies/ACKs carry our non-zero software-id nibble. They are not input
     -- notifications and must not queue behind animation frames.
-    if (report:byte(4) & 0x0f) ~= 0 then return false end
+    if sub >= 0x80 or (report:byte(4) & 0x0f) == SW_ID then return false end
     -- Receiver lifecycle notifications belong to the physical root even when
     -- a 0x41 connection event carries the newly allocated child devnum.
     local devnum = report:byte(2)
-    return devnum >= 1 and devnum <= 6 and devnum or 0
+    return slot_number(devnum) and devnum or 0
   end,
   enumerate_controllers = function(dev)
+    dev.rescan_requested_at = nil
     local children = receiver_children(dev)
     -- Pairing status is serialized for every GUI state frame. Keep the result
     -- of the explicit discovery/reconciliation pass so serialization does not
@@ -948,18 +1344,25 @@ callbacks = {
   end,
   start_pairing = function(dev, timeout_secs)
     if not dev.receiver then error("pairing is receiver-only") end
-    v1_write(dev, DIRECT, 0x00b2, bytes(0x01, 0, math.min(255, timeout_secs)))
-    dev.pairing_state, dev.pairing_error = "listening", nil
+    if bolt_receiver(dev) then return bolt.start(dev, timeout_secs) end
+    pairing_command(dev, bytes(0x01, 0, math.min(255, timeout_secs)))
+    dev.pairing_state, dev.pairing_error, dev.pairing_linked = "listening", nil, nil
   end,
   stop_pairing = function(dev)
     if not dev.receiver then error("pairing is receiver-only") end
+    if bolt_receiver(dev) then return bolt.stop(dev) end
     v1_write(dev, DIRECT, 0x00b2, bytes(0x02, 0, 0))
     dev.pairing_state, dev.pairing_error = "idle", nil
   end,
+  pair_candidate = function(dev, id)
+    if not bolt_receiver(dev) then error("this receiver pairs whichever device announces itself") end
+    bolt.pick(dev, id)
+  end,
   unpair = function(dev, slot)
     if not dev.receiver then error("pairing is receiver-only") end
-    v1_write(dev, DIRECT, 0x00b2, bytes(0x03, slot))
+    if bolt_receiver(dev) then bolt.unpair(dev, slot) else pairing_command(dev, bytes(0x03, slot)) end
     dev.pairing_state = "idle"
+    if dev.slot_online then dev.slot_online[slot] = nil end
     if dev.pairing_children then
       local remaining = {}
       for _, child in ipairs(dev.pairing_children) do
@@ -970,26 +1373,40 @@ callbacks = {
   end,
   pairing_status = function(dev)
     if not dev.receiver then error("pairing is receiver-only") end
+    if bolt_receiver(dev) then bolt.expire(dev) end
     local children = dev.pairing_children or {}
     local slots = {}
     for _, child in ipairs(children) do
-      slots[#slots + 1] = { slot = child.index, device_id = child.id, name = child.name, connected = true }
+      slots[#slots + 1] = { slot = child.index, device_id = child.id, name = child.name,
+        connected = dev.slot_online ~= nil and dev.slot_online[child.index] == true }
     end
-    return { state = dev.pairing_state or "idle", error = dev.pairing_error,
-      max_slots = dev.receiver.max_slots, slots = slots }
+    return bolt.status(dev, { state = dev.pairing_state or "idle", error = dev.pairing_error,
+      max_slots = dev.receiver.max_slots, slots = slots })
   end,
   initialize = function(dev)
+    if dev.match.vendor_wide and not dev.match.key and RECEIVERS[dev.match.pid] then
+      return declined(dev, "a receiver is driven only through its own device entry")
+    end
+    local long_only = long_only_collection(dev.match)
+    dev.long_only = long_only or nil
+    dev.direct_link = (not dev.match.key and not dev.match.index and not RECEIVERS[dev.match.pid]) or nil
+    dev.probe_deadline = dev.direct_link and halod.monotonic_ms() + PROBE_BUDGET_MS or nil
+    dev.hidpp_answered = nil
     local ok, result = pcall(describe_device, dev)
+    dev.probe_deadline = nil
     if ok then return result end
+    if relayed(result) then return declined(dev, "HID++ replies on this node come from a receiver slot") end
     -- A powered-off device stays enumerated through its dongle: a receiver
     -- answers for an absent slot with its own error, an audio dongle with a
     -- device error or a refused write, and Linux may answer ROOT from cache
     -- and fail on a later request.
     local code, receiver = hidpp_error(result)
-    local off = unreachable(result)
-      or (receiver and (code == 0x04 or code == 0x08 or code == 0x09))
-      or (dev.long_only
-        and (code == 0x05 or tostring(result):find("HID write error", 1, true) ~= nil))
+    local refused = tostring(result):find("HID write error", 1, true) ~= nil
+    local off = long_only and (code == 0x05 or refused)
+    if not off and dev.direct_link and not dev.hidpp_answered and (unreachable(result) or receiver or refused) then
+      return declined(dev, "no HID++ 2.0 answer on this node: " .. tostring(result))
+    end
+    off = off or unreachable(result) or (receiver and (code == 0x04 or code == 0x08 or code == 0x09))
     if not off then error(result, 0) end
     log("logitech: device is not powered on: " .. tostring(result), "trace")
     return { ok = false }
@@ -1014,7 +1431,12 @@ callbacks = {
   end,
   event = function(dev, event)
     if event.transport ~= "hid" then return nil end
-    local report_devnum, sub = event.report:byte(2), event.report:byte(3)
+    local report_devnum, sub = sender(dev, event.report), event.report:byte(3)
+    if bolt_receiver(dev) then
+      local outcome = bolt.expire(dev) or nil
+      outcome = bolt.event(dev, event.report, branded, paired_type(dev)) or outcome
+      if outcome then return outcome end
+    end
     if dev.receiver then
       if sub == 0x4a then
         local open = ((event.report:byte(4) or 0) & 0x01) ~= 0
@@ -1022,10 +1444,17 @@ callbacks = {
         if open then
           dev.pairing_state, dev.pairing_error = "listening", nil
           return { state_changed = true }
-        elseif code == 0 then
+        elseif code == 0 and dev.pairing_linked then
+          dev.pairing_linked = nil
           v1_write(dev, DIRECT, 0x0002, bytes(0x02))
           dev.pairing_state, dev.pairing_error = "paired", nil
           return { state_changed = true, children_changed = true }
+        elseif code == 0 and dev.pairing_state == "listening" then
+          dev.pairing_state, dev.pairing_error = "error", "no device paired before the pairing window closed"
+          return { state_changed = true }
+        elseif code == 0 then
+          dev.pairing_state, dev.pairing_error = "idle", nil
+          return { state_changed = true }
         else
           local errors = {
             [1] = "no device found before the pairing window closed",
@@ -1038,12 +1467,19 @@ callbacks = {
           return { state_changed = true }
         end
       elseif sub == 0x41 then
-        if dev.pairing_state == "listening" then
-          dev.pairing_state, dev.pairing_error = "paired", nil
+        local online = ((event.report:byte(5) or 0x40) & 0x40) == 0
+        dev.slot_online = dev.slot_online or {}
+        dev.slot_online[report_devnum] = online
+        local known = known_slot(dev, report_devnum)
+        if dev.pairing_state == "listening" and online and not known then
+          dev.pairing_state, dev.pairing_error, dev.pairing_linked = "paired", nil, true
         end
-        return { state_changed = true, children_changed = true }
+        return { state_changed = true, children_changed = (online or not known) and request_rescan(dev) or nil }
       end
     end
+    local setting = setting_changed(dev, event.report)
+    if setting then return setting end
+    if ((event.report:byte(4) or 0) & 0x0f) ~= 0 then return nil end
     if dev.onboard and report_devnum == dev.hidpp.devnum
         and sub == dev.hidpp.features[ONBOARD_PROFILES] then
       local address = event.report:byte(4)
@@ -1073,6 +1509,10 @@ callbacks = {
       if dev.lighting.last_state then callbacks.apply(dev, dev.lighting.last_state)
       else restore_rgb_control(dev) end
       return nil
+    end
+    for _, setting in ipairs(SETTINGS) do
+      local input = setting.input and setting.input(dev, event.report)
+      if input then return { button_events = input } end
     end
     local buttons = button_events(dev, event.report)
     if not buttons then return nil end
@@ -1107,7 +1547,16 @@ callbacks = {
       steps = steps, available_dpis = dev.available_dpis, onboard = onboard,
       mode_control = dev.onboard and "host_mode" or nil, current = current }
   end,
-  read_status = function(_dev) return {} end,
+  read_status = function(dev)
+    local status = { ranges = {}, choices = {} }
+    if dev.report_rates then status.choices.report_rate = selected_report_rate(dev, dev.report_rates) end
+    for _, setting in ipairs(SETTINGS) do
+      if setting.status then setting.status(dev, status) end
+    end
+    if next(status.ranges) == nil then status.ranges = nil end
+    if next(status.choices) == nil then status.choices = nil end
+    return status
+  end,
   key_remap_host_mode = function(dev)
     return not dev.onboard or dev.onboard.mode == 2
   end,
@@ -1207,17 +1656,18 @@ callbacks = {
     remap.set_layer(dev, active)
   end,
   set_range = function(dev, key, value)
+    local handler = setting_handler(dev, key)
+    if handler then return handler(dev, value) end
     if key == "power_off_timer" then
       if not dev.power_off_timer then error("power-off timer unavailable") end
       feature(dev, ADC_MEASUREMENT, 0x20, bytes(math.max(1, math.min(60, math.floor(value)))))
-    elseif dev.bass_key and key == dev.bass_key then
+    elseif key == "bass_tone" and dev.bass_tone then
       feature(dev, BASS_TONE, 0x10, bytes(math.max(0, math.min(100, math.floor(value + 0.5)))))
     elseif key == "sidetone" then
       feature(dev, SIDETONE, 0x10, bytes(math.max(0, math.min(100, value))))
     elseif key == "brightness" then
       local level = math.max(0, math.min(0xffff, value))
-      -- Some firmware accepts only discrete levels (G560: 0/25/50/100).
-      local levels = dev.profile and dev.profile.brightness_levels
+      local levels = BRIGHTNESS_LEVELS[dev.match.pid]
       if levels then
         local best = levels[1]
         for _, candidate in ipairs(levels) do
@@ -1231,6 +1681,8 @@ callbacks = {
     end
   end,
   set_boolean = function(dev, key, value)
+    local handler = setting_handler(dev, key)
+    if handler then return handler(dev, value) end
     if key == "host_mode" and dev.lighting and profile_managed(dev) then
       local last = dev.lighting.last_state
       if not value then lighting.release_rgb_control(dev)
@@ -1249,10 +1701,6 @@ callbacks = {
       local mode = value and (current | mask) or (current & (~mask))
       feature(dev, HIRES_WHEEL, 0x20, bytes(mode, 0))
       dev.hires.mode = mode
-    elseif key == "fn_inversion" then
-      if not dev.fn_inversion or not dev.fn_inversion.writeable then error("Fn inversion is read-only") end
-      feature(dev, K375S_FN_INVERSION, 0x10, bytes(0, value and 1 or 0))
-      dev.fn_inversion.value = value
     elseif key == "brightness_on" then
       if not dev.brightness or not dev.brightness.has_on_off then error("brightness on/off unavailable") end
       feature(dev, BRIGHTNESS_CONTROL, 0x40, bytes(value and 1 or 0))
@@ -1275,17 +1723,23 @@ callbacks = {
       out[#out + 1] = { key = "hires_resolution", value = (current & 0x02) ~= 0 }
       out[#out + 1] = { key = "hires_diversion", value = (current & 0x01) ~= 0 }
     end
-    if dev.fn_inversion then
-      dev.fn_inversion.value = (feature(dev, K375S_FN_INVERSION, 0x00, bytes(0)):byte(2) or 0) ~= 0
-      out[#out + 1] = { key = "fn_inversion", value = dev.fn_inversion.value }
-    end
     if dev.brightness and dev.brightness.has_on_off then
       dev.brightness.on = ((feature(dev, BRIGHTNESS_CONTROL, 0x30):byte(1) or 0) & 1) ~= 0
       out[#out + 1] = { key = "brightness_on", value = dev.brightness.on }
     end
+    for _, setting in ipairs(SETTINGS) do
+      if setting.booleans then setting.booleans(dev, out) end
+    end
     return out
   end,
+  trigger_action = function(dev, key)
+    local handler = setting_handler(dev, key)
+    if not handler then error("unknown action control: " .. key) end
+    handler(dev)
+  end,
   set_choice = function(dev, key, selected)
+    local handler = setting_handler(dev, key)
+    if handler then return handler(dev, selected) end
     if key ~= "report_rate" then error("unknown choice control: " .. key) end
     local rates = assert(dev.report_rates, "REPORT_RATE unavailable")
     local option = assert(rates.options[selected + 1], "report-rate selection out of range")
