@@ -45,6 +45,15 @@ local HIRES_WHEEL = 0x2121
 local BRIGHTNESS_CONTROL = 0x8040
 local BATTERY_STATUS = 0x1000
 local EXTENDED_DPI = 0x2202
+local PERSISTENT_REMAP = 0x1c00
+local SOLAR_DASHBOARD = 0x4301
+
+local SYNTHETIC = {
+  wheel = { left = 0xf001, right = 0xf002, tap = 0xf003 },
+  gesture = { up = 0xf011, down = 0xf012, left = 0xf013, right = 0xf014, tap = 0xf015 },
+}
+local function is_synthetic(cid) return cid >= 0xf000 end
+local solar
 
 local function bytes(...) return string.char(...) end
 
@@ -535,6 +544,7 @@ local function battery_reading(dev)
   local state = dev.hidpp
   if not state then return nil end
   local features, devnum = state.features, state.devnum
+  if dev.solar and not features[UNIFIED_BATTERY] and not features[BATTERY_STATUS] then return solar.battery(dev) end
   local index = features[UNIFIED_BATTERY]
   if index then
     local reply = request(dev, devnum, index, 0x10)
@@ -634,12 +644,16 @@ end
 local settings_api = {
   bytes = bytes, feature = feature, notify = notify, confirm = confirm, unknown_value = unknown_value,
   known = known, unreachable = unreachable, version_at_least = feature_version_at_least,
+  sender = sender, synthetic = SYNTHETIC,
 }
 local pointer = halod.require("lib.hidpp2.pointer")(settings_api)
+solar = halod.require("lib.hidpp2.solar")(settings_api)
 local SETTINGS = {}
 for _, module in ipairs({ halod.require("lib.hidpp2.wheel")(settings_api), pointer,
     halod.require("lib.hidpp2.hosts")(settings_api), halod.require("lib.hidpp2.keyboard")(settings_api),
-    halod.require("lib.hidpp2.haptics")(settings_api) }) do
+    halod.require("lib.hidpp2.haptics")(settings_api), halod.require("lib.hidpp2.leds")(settings_api),
+    halod.require("lib.hidpp2.illumination")(settings_api), halod.require("lib.hidpp2.gestures")(settings_api),
+    solar }) do
   for _, setting in ipairs(module.settings) do SETTINGS[#SETTINGS + 1] = setting end
 end
 
@@ -874,7 +888,9 @@ local remap = halod.require("lib.hidpp2.remap")({
   mouse_button_spy = MOUSE_BUTTON_SPY,
   full_key_customization = FULL_KEY_CUSTOMIZATION, control_list = CONTROL_LIST,
   fkc = fkc, write_fkc_presets = write_fkc_presets,
+  persistent_remap = PERSISTENT_REMAP, synthetic = SYNTHETIC, is_synthetic = is_synthetic, confirm = confirm,
 })
+SETTINGS[#SETTINGS + 1] = remap.setting
 local remap_buttons = remap.buttons
 local set_remap_mapping = remap.set_mapping
 local button_events = remap.events
@@ -1051,19 +1067,6 @@ local function describe_device(dev)
     capability("dpi")
   end
   local buttons = remap_buttons(dev)
-  if #buttons > 0 then
-    local exposed, defaults = {}, {}
-    for _, button in ipairs(buttons) do exposed[button.cid] = true end
-    local spy_profile = dev.remap.backend == "spy" and dev.onboard and dev.onboard.profile
-    for _, mapping in ipairs(profile.defaults or onboard_defaults(spy_profile, buttons)) do
-      if exposed[mapping.cid] then defaults[#defaults + 1] = mapping end
-    end
-    -- Firmware ignores per-control divert while a mouse is in onboard mode;
-    -- remap only takes effect in host mode. See docs/hidpp2.md.
-    result.key_remap = { buttons = buttons, requires_host_mode = dev.onboard ~= nil,
-      default_mappings = defaults }
-    capability("key_remap")
-  end
   local rates = report_rates(dev)
   if rates and #rates.options > 0 then
     dev.report_rates = rates
@@ -1193,8 +1196,26 @@ local function describe_device(dev)
     end
   end
   probe_settings(dev, declare)
+  local remap_list = {}
+  for _, button in ipairs(buttons) do remap_list[#remap_list + 1] = button end
+  for _, setting in ipairs(SETTINGS) do
+    if setting.buttons then setting.buttons(dev, remap_list) end
+  end
+  if #remap_list > 0 then
+    local exposed, defaults = {}, {}
+    for _, button in ipairs(remap_list) do exposed[button.cid] = true end
+    local spy_profile = dev.remap.backend == "spy" and dev.onboard and dev.onboard.profile
+    for _, mapping in ipairs(profile.defaults or onboard_defaults(spy_profile, buttons)) do
+      if exposed[mapping.cid] then defaults[#defaults + 1] = mapping end
+    end
+    -- Firmware ignores per-control divert while a mouse is in onboard mode;
+    -- remap only takes effect in host mode. See docs/hidpp2.md.
+    result.key_remap = { buttons = remap_list, requires_host_mode = dev.onboard ~= nil,
+      default_mappings = defaults }
+    capability("key_remap")
+  end
   if has(features, UNIFIED_BATTERY) or has(features, BATTERY_STATUS) or has(features, ADC_MEASUREMENT)
-      or has(features, BATTERY_VOLTAGE) then
+      or has(features, BATTERY_VOLTAGE) or has(features, SOLAR_DASHBOARD) then
     capability("battery")
   end
   if dev.match.key or has(features, WIRELESS_DEVICE_STATUS) then
@@ -1211,6 +1232,12 @@ local function describe_device(dev)
 end
 
 local function release_on_close(dev)
+  for _, setting in ipairs(SETTINGS) do
+    if setting.close and dev.hidpp then
+      local ok, err = pcall(setting.close, dev)
+      if not ok then log("logitech: setting release failed: " .. tostring(err), "debug") end
+    end
+  end
   if not dev.lighting or dev.lighting.host == false then return end
   -- Host-owned LEDs stay dark without a host, e.g. at the login screen.
   if profile_managed(dev) then
@@ -1274,7 +1301,7 @@ local function setting_changed(dev, report)
   for code, setting in pairs(SETTING_BROADCASTS) do
     if state.features[code] == report:byte(3) then
       if (report:byte(4) & 0x0f) == 0 and not setting.announced(report) then return nil end
-      local ok, changed = pcall(setting.reread, dev)
+      local ok, changed = pcall(setting.reread, dev, report)
       if not ok then log("logitech: setting re-read failed: " .. tostring(changed), "debug") end
       return ok and changed and { state_changed = true } or nil
     end
@@ -1485,6 +1512,10 @@ callbacks = {
       if dev.lighting.last_state then callbacks.apply(dev, dev.lighting.last_state)
       else restore_rgb_control(dev) end
       return nil
+    end
+    for _, setting in ipairs(SETTINGS) do
+      local input = setting.input and setting.input(dev, event.report)
+      if input then return { button_events = input } end
     end
     local buttons = button_events(dev, event.report)
     if not buttons then return nil end
@@ -1704,6 +1735,11 @@ callbacks = {
       if setting.booleans then setting.booleans(dev, out) end
     end
     return out
+  end,
+  trigger_action = function(dev, key)
+    local handler = setting_handler(dev, key)
+    if not handler then error("unknown action control: " .. key) end
+    handler(dev)
   end,
   set_choice = function(dev, key, selected)
     local handler = setting_handler(dev, key)

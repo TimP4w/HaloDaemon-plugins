@@ -2,6 +2,7 @@
 
 return function(api)
 local bytes, feature, unknown_value, confirm = api.bytes, api.feature, api.unknown_value, api.confirm
+local sender, WHEEL = api.sender, api.synthetic.wheel
 
 local SMARTSHIFT, SMARTSHIFT_ENHANCED = 0x2110, 0x2111
 local THUMBWHEEL = 0x2150
@@ -116,10 +117,48 @@ local function write_thumbwheel(dev, field, value)
   confirm("thumb wheel setting", value, nil, state[field])
 end
 
+local SINGLE_TAP = 0x08
+local ROTATION_STATES = { [0] = "inactive", [1] = "start", [2] = "active", [3] = "stop" }
+
+local function be16(reply, i) return ((reply:byte(i) or 0) << 8) | (reply:byte(i + 1) or 0) end
+
+local function repeated(cid, count, out)
+  for _ = 1, count do out[#out + 1] = cid end
+  return out
+end
+
+local function thumbwheel_input(dev, report)
+  local state = dev.thumbwheel
+  if not state or not state.diverted or sender(dev, report) ~= dev.hidpp.devnum then return nil end
+  if report:byte(3) ~= dev.hidpp.features[THUMBWHEEL] or report:byte(4) ~= 0x00 then return nil end
+  local raw = be16(report, 5)
+  local rotation = raw >= 0x8000 and raw - 0x10000 or raw
+  local phase = api.known(dev, "thumb wheel rotation status", ROTATION_STATES, report:byte(9) or 0, "active")
+  if phase == "start" then state.remainder = 0 end
+  local total = (state.remainder or 0) + rotation * state.native
+  local notches = total >= 0 and total // state.resolution or -((-total) // state.resolution)
+  state.remainder = total - notches * state.resolution
+  local clicked = {}
+  local positive = state.positive_right and WHEEL.right or WHEEL.left
+  local negative = state.positive_right and WHEEL.left or WHEEL.right
+  repeated(notches > 0 and positive or negative, math.abs(notches), clicked)
+  if state.tap and phase == "inactive" and ((report:byte(10) or 0) & SINGLE_TAP) ~= 0 then
+    clicked[#clicked + 1] = WHEEL.tap
+  end
+  if #clicked == 0 then return nil end
+  return { pressed = {}, released = {}, clicked = clicked }
+end
+
 local thumbwheel = {
   probe = function(dev, declare, handle)
     if not has(dev, THUMBWHEEL) then return end
-    local state = {}
+    local info = feature(dev, THUMBWHEEL, 0x00)
+    local state = { native = be16(info, 1), resolution = be16(info, 3),
+      positive_right = ((info:byte(5) or 0) & 0x01) ~= 0, tap = ((info:byte(6) or 0) & SINGLE_TAP) ~= 0 }
+    if state.native == 0 or state.resolution == 0 then
+      unknown_value(dev, "thumb wheel resolution", state.resolution)
+      state.native, state.resolution = 1, 1
+    end
     read_thumbwheel(dev, state)
     dev.thumbwheel = state
     declare("booleans", { key = "thumbwheel_invert", label = "Thumb Wheel Direction", category = "Thumb Wheel" })
@@ -132,6 +171,18 @@ local thumbwheel = {
     if not state then return end
     out[#out + 1] = { key = "thumbwheel_invert", value = state.inverted }
     out[#out + 1] = { key = "thumbwheel_diversion", value = state.diverted }
+  end,
+  buttons = function(dev, out)
+    local state = dev.thumbwheel
+    if not state then return end
+    out[#out + 1] = { cid = WHEEL.left, label = "Thumb Wheel Left", divertable = true, group = 0 }
+    out[#out + 1] = { cid = WHEEL.right, label = "Thumb Wheel Right", divertable = true, group = 0 }
+    if state.tap then out[#out + 1] = { cid = WHEEL.tap, label = "Thumb Wheel Tap", divertable = true, group = 0 } end
+  end,
+  input = thumbwheel_input,
+  close = function(dev)
+    local state = dev.thumbwheel
+    if state and state.diverted then feature(dev, THUMBWHEEL, 0x20, bytes(0, state.inverted and 1 or 0, 0)) end
   end,
 }
 

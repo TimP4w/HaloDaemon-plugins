@@ -10,7 +10,15 @@ local REPROG_CONTROLS_V4 = api.reprog_controls_v4
 local GKEY, MOUSE_BUTTON_SPY = api.gkey, api.mouse_button_spy
 local FKC, CONTROL_LIST = api.full_key_customization, api.control_list
 local fkc, write_fkc_presets = api.fkc, api.write_fkc_presets
+local PERSISTENT_REMAP, synthetic, is_synthetic, confirm = api.persistent_remap, api.synthetic, api.is_synthetic, api.confirm
 local CONTROLS = halod.require("lib.hidpp2.controls")
+local RAW_XY, VIRTUAL = 0x01, 0x80
+local GESTURE_FLAGS = 0x33
+local CURRENT_HOST = 0xff
+local GESTURE_THRESHOLD = 50
+
+local function be16(reply, i) return ((reply:byte(i) or 0) << 8) | (reply:byte(i + 1) or 0) end
+local function signed16(value) return value >= 0x8000 and value - 0x10000 or value end
 
 local SPY_SLOT_NAMES = { [0] = "Left Click", [1] = "Right Click", [2] = "Middle Click", [3] = "Back" }
 
@@ -21,20 +29,25 @@ end
 local function remap_buttons(dev)
   local state = dev.hidpp
   local features, devnum = state.features, state.devnum
-  local buttons, backend = {}, nil
+  local buttons, backend, gesture_cid = {}, nil, nil
   local reprog = features[REPROG_CONTROLS_V4]
   if reprog then
     backend = "reprog"
     local count = request(dev, devnum, reprog, 0x00):byte(1) or 0
+    local raw_xy, virtual_raw_xy
     for i = 0, count - 1 do
       local info = request(dev, devnum, reprog, 0x10, bytes(i))
-      local hi, lo, _, _, flags, _, group = info:byte(1, 7)
+      local hi, lo, _, _, flags, _, group, _, more = info:byte(1, 9)
       if hi and lo and flags and (flags & 0x20) ~= 0 then
         local cid = (hi << 8) | lo
         local label = CONTROLS[cid] or string.format("Button 0x%04X", cid)
         buttons[#buttons + 1] = { cid = cid, label = label, divertable = true, group = group or 0 }
+        if ((more or 0) & RAW_XY) ~= 0 then
+          if (flags & VIRTUAL) == 0 then raw_xy = raw_xy or cid else virtual_raw_xy = virtual_raw_xy or cid end
+        end
       end
     end
+    gesture_cid = raw_xy or virtual_raw_xy
   elseif features[GKEY] then
     backend = "gkey"
     local count = request(dev, devnum, features[GKEY], 0x00):byte(1) or 0
@@ -62,8 +75,20 @@ local function remap_buttons(dev)
     end
     dev.fkc = { index = index, cids = {} }
     for cid, cidx in pairs(index) do dev.fkc.cids[cidx] = cid end
+  elseif features[PERSISTENT_REMAP] then
+    backend = "persistent"
+    local count = feature(dev, PERSISTENT_REMAP, 0x10):byte(1) or 0
+    for i = 0, count - 1 do
+      local reply = feature(dev, PERSISTENT_REMAP, 0x20, bytes(i, CURRENT_HOST, 0))
+      local cid = ((reply:byte(1) or 0) << 8) | (reply:byte(2) or 0)
+      if cid ~= 0 then
+        buttons[#buttons + 1] = { cid = cid, label = CONTROLS[cid] or string.format("Button 0x%04X", cid),
+          divertable = true, group = 0 }
+      end
+    end
   end
-  dev.remap = { backend = backend, buttons = buttons, base = {}, shifted = {}, layer = false, previous = {} }
+  dev.remap = { backend = backend, buttons = buttons, base = {}, shifted = {}, layer = false, previous = {},
+    gesture_cid = gesture_cid }
   if backend == "spy" then
     local ok, reply = pcall(request, dev, devnum, features[MOUSE_BUTTON_SPY], 0x30)
     if ok and #reply >= 16 then
@@ -86,7 +111,43 @@ local function any_mapped(remap)
   return next(remap.base) ~= nil or next(remap.shifted) ~= nil
 end
 
-local layer_rows
+local layer_rows, write_persistent, gesture_motion, gesture_button
+
+
+local function persistent_action(action)
+  if type(action) == "table" and action.type == "scroll" then
+    local clicks = math.floor(action.clicks or 0) & 0xffff
+    return action.axis == "horizontal" and 0x06 or 0x05, clicks
+  end
+  local row = fkc.native_row(action)
+  if row and row.opcode == fkc.OP_DISABLE then return 0x00, 0 end
+  if row and row.opcode == fkc.OP_MOUSE then return 0x02, row.params end
+  if row and row.opcode == fkc.OP_CONSUMER then return 0x07, row.params end
+  error("this device stores only disable, mouse button, scroll and media key actions", 0)
+end
+
+local function read_persistent(dev, cid)
+  local reply = feature(dev, PERSISTENT_REMAP, 0x30, bytes(cid >> 8, cid & 0xff, CURRENT_HOST))
+  return { action = reply:byte(4) or 0, value = be16(reply, 5), remapped = ((reply:byte(8) or 0) & 0x01) ~= 0 }
+end
+
+write_persistent = function(dev, cid, base, shifted)
+  local remap = dev.remap
+  if not action_is_native(shifted) then error("this device stores one action per control, without a shifted layer", 0) end
+  if action_is_native(base) then
+    feature(dev, PERSISTENT_REMAP, 0x50, bytes(cid >> 8, cid & 0xff, CURRENT_HOST))
+    confirm("default action", false, nil, read_persistent(dev, cid).remapped)
+    remap.base[cid] = nil
+    return
+  end
+  local action, value = persistent_action(base)
+  feature(dev, PERSISTENT_REMAP, 0x40, bytes(cid >> 8, cid & 0xff, CURRENT_HOST, action, value >> 8, value & 0xff, 0))
+  local stored_action = read_persistent(dev, cid)
+  if stored_action.action ~= action or stored_action.value ~= value then
+    error("the device kept another action for this control", 0)
+  end
+  remap.base[cid] = true
+end
 
 -- Remap table entry n-1 is the HID button physical button n reports; 0
 -- suppresses the native report while the spy event still fires.
@@ -126,8 +187,13 @@ local function layer_shift_cid(remap)
   end
 end
 
+local function gestures_on(dev, cid)
+  return dev.gestures ~= nil and dev.gestures.on and dev.remap.gesture_cid == cid
+end
+
 local function write_divert(dev, cid, divert)
-  local payload = { (cid >> 8) & 0xff, cid & 0xff, divert and 0x03 or 0x02 }
+  local flags = gestures_on(dev, cid) and GESTURE_FLAGS or (divert and 0x03 or 0x02)
+  local payload = { (cid >> 8) & 0xff, cid & 0xff, flags }
   for _ = 1, 13 do payload[#payload + 1] = 0 end
   feature(dev, REPROG_CONTROLS_V4, 0x30, bytes(table.unpack(payload)))
 end
@@ -185,6 +251,8 @@ local function copy(t) local out = {}; for k, v in pairs(t) do out[k] = v end; r
 
 local function set_mapping(dev, cid, base, shifted)
   local remap = assert(dev.remap, "remap unavailable")
+  if is_synthetic(cid) then return end
+  if remap.backend == "persistent" then return write_persistent(dev, cid, base, shifted) end
   base, shifted = stored(remap, base), stored(remap, shifted)
   if remap.backend == "fkc" then
     if same_row(remap.base[cid], base) and same_row(remap.shifted[cid], shifted) then return end
@@ -219,13 +287,44 @@ local function rearm(dev)
   sync(dev, before)
 end
 
+local GESTURE = synthetic.gesture
+
+local function swipe(dx, dy)
+  local ax, ay = math.abs(dx), math.abs(dy)
+  if math.max(ax, ay) < GESTURE_THRESHOLD then return nil end
+  if ax >= 2 * ay then return dx > 0 and GESTURE.right or GESTURE.left end
+  if ay >= 2 * ax then return dy > 0 and GESTURE.down or GESTURE.up end
+end
+
+gesture_motion = function(dev, packet_in)
+  local state = dev.gestures
+  if not state or not state.held or state.committed then return nil end
+  state.dx = state.dx + signed16(be16(packet_in, 5))
+  state.dy = state.dy + signed16(be16(packet_in, 7))
+  local direction = swipe(state.dx, state.dy)
+  if not direction then return nil end
+  state.committed = true
+  return { pressed = {}, released = {}, clicked = { direction } }
+end
+
+gesture_button = function(dev, held)
+  local state = dev.gestures
+  if not state or not state.on then return nil end
+  if held and not state.held then
+    state.held, state.dx, state.dy, state.committed = true, 0, 0, false
+  elseif not held and state.held then
+    state.held = false
+    if not state.committed then return { GESTURE.tap } end
+  end
+end
+
 local function button_events(dev, packet_in)
   local remap = dev.remap
   if not remap or not remap.backend or #packet_in < 4 then return nil end
   local devnum = dev.hidpp and dev.hidpp.devnum or dev.match.index or DIRECT
   if sender(dev, packet_in) ~= devnum then return nil end
   local sub, address = packet_in:byte(3), packet_in:byte(4)
-  local current = {}
+  local current, clicked = {}, nil
   if remap.backend == "fkc" then
     if sub == dev.hidpp.features[FKC] then
       log(string.format("logitech: key customization event %s",
@@ -254,18 +353,25 @@ local function button_events(dev, packet_in)
         if not seen[cid] then current[#current + 1] = cid; seen[cid] = true end
       end
     end
+  elseif remap.backend == "persistent" then
+    return nil
   else
+    local reprog = remap.backend == "reprog" and sub == dev.hidpp.features[REPROG_CONTROLS_V4]
+    if reprog and address == 0x10 then return gesture_motion(dev, packet_in) end
     if address ~= 0 then return nil end
     local expected = remap.backend == "reprog" and dev.hidpp.features[REPROG_CONTROLS_V4]
       or remap.backend == "gkey" and dev.hidpp.features[GKEY]
       or dev.hidpp.features[MOUSE_BUTTON_SPY]
     if sub ~= expected then return nil end
     if remap.backend == "reprog" then
+      local gesture_held = false
       for pos = 5, math.min(#packet_in - 1, 12), 2 do
         local hi, lo = packet_in:byte(pos), packet_in:byte(pos + 1)
         local cid = hi and lo and ((hi << 8) | lo) or 0
-        if cid ~= 0 then current[#current + 1] = cid end
+        if cid ~= 0 and gestures_on(dev, cid) then gesture_held = true
+        elseif cid ~= 0 then current[#current + 1] = cid end
       end
+      clicked = gesture_button(dev, gesture_held)
     else
       local bits = (packet_in:byte(5) or 0) | ((packet_in:byte(6) or 0) << 8)
       for bit = 0, 15 do if (bits & (1 << bit)) ~= 0 then current[#current + 1] = bit + 1 end end
@@ -278,10 +384,53 @@ local function button_events(dev, packet_in)
     if not found then released[#released + 1] = cid end
   end
   remap.previous = {}; for _, cid in ipairs(current) do remap.previous[cid] = true end
-  return { pressed = pressed, released = released }
+  return { pressed = pressed, released = released, clicked = clicked }
 end
 
+local function read_gestures(dev)
+  local cid = dev.remap.gesture_cid
+  local flags = feature(dev, REPROG_CONTROLS_V4, 0x20, bytes(cid >> 8, cid & 0xff, 0)):byte(3) or 0
+  dev.gestures.on = (flags & 0x11) == 0x11
+end
+
+local function write_gestures(dev, on)
+  local cid = dev.remap.gesture_cid
+  local flags = on and GESTURE_FLAGS or (0x22 | (suppressed(dev.remap, cid) and 0x01 or 0))
+  local payload = { cid >> 8, cid & 0xff, flags }
+  for _ = 1, 13 do payload[#payload + 1] = 0 end
+  feature(dev, REPROG_CONTROLS_V4, 0x30, bytes(table.unpack(payload)))
+end
+
+local gestures = {
+  probe = function(dev, declare, handle)
+    if not dev.remap or not dev.remap.gesture_cid then return end
+    dev.gestures = { held = false }
+    read_gestures(dev)
+    declare("booleans", { key = "gestures", label = "Gestures", category = "Gestures" })
+    handle("gestures", function(d, value)
+      write_gestures(d, value)
+      read_gestures(d)
+      confirm("gesture reporting", value, nil, d.gestures.on)
+      d.gestures.held = false
+    end)
+  end,
+  booleans = function(dev, out)
+    if dev.gestures then out[#out + 1] = { key = "gestures", value = dev.gestures.on } end
+  end,
+  buttons = function(dev, out)
+    if not dev.gestures then return end
+    for _, button in ipairs({ { GESTURE.up, "Gesture Up" }, { GESTURE.down, "Gesture Down" },
+        { GESTURE.left, "Gesture Left" }, { GESTURE.right, "Gesture Right" }, { GESTURE.tap, "Gesture Tap" } }) do
+      out[#out + 1] = { cid = button[1], label = button[2], divertable = true, group = 0 }
+    end
+  end,
+  close = function(dev)
+    if dev.gestures and dev.gestures.on then write_gestures(dev, false) end
+  end,
+}
+
 return {
+  setting = gestures,
   buttons = remap_buttons,
   set_mapping = set_mapping,
   set_layer = set_layer,

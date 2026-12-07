@@ -1110,9 +1110,9 @@ local function catch_all_tests(h)
   local off = callbacks.initialize(headset_off)
   h:assert(off.ok == false and off.retry == nil, "a long-only collection refusing writes is retried later")
 
-  local litra = node({ pid = 0xc900, usage_page = 0xff43, usage = 0x0202 }, joined(
-    { wire_frame(0x11, 0xff, 0x00, 0x0a, { 1 }) }, feature_table(0xff, 1, { 0x0001, 0x1990 })))
-  final_rejection(callbacks.initialize(litra), "a HID++ node with no supported feature is rejected for good")
+  local firmware_only = node({ pid = 0xc0de, usage_page = 0xff43, usage = 0x0202 }, joined(
+    { wire_frame(0x11, 0xff, 0x00, 0x0a, { 1 }) }, feature_table(0xff, 1, { 0x0001, 0x00d0 })))
+  final_rejection(callbacks.initialize(firmware_only), "a HID++ node with no supported feature is rejected for good")
 
   local unknown_mouse = node({ pid = 0xc0de, usage_page = 0xff00, usage = 1 }, joined(
     { wire_frame(0x10, 0xff, 0x00, 0x0a, { 1 }) },
@@ -1676,6 +1676,256 @@ local function bolt_session_tests(h)
     "a refused pairing is cancelled and the flags restored")
 end
 
+local function new_feature_tests(h, t)
+  local frame = direct_frame
+  local open, requests, reset, control, keys = t.open, t.requests, t.reset, t.control, t.keys
+  local booleans, fails, broadcast, logged = t.booleans, t.fails, t.broadcast, t.logged
+  local function cids(result)
+    local out = {}
+    for _, button in ipairs(result.key_remap and result.key_remap.buttons or {}) do out[#out + 1] = button.cid end
+    return out
+  end
+  local function clicked(outcome) return outcome and outcome.button_events and outcome.button_events.clicked end
+  local LEFT, RIGHT, TAP = 0xf001, 0xf002, 0xf003
+
+  local wheel_info = frame(2, 0x0a, { 0x00, 0x0f, 0x00, 0x78, 0x01, 0x08 })
+  local wheel, wheel_result, wheel_callbacks = open({ 0x2150 }, { wheel_info, frame(2, 0x1a, { 0, 0 }) })
+  h:assert_eq(cids(wheel_result), { LEFT, RIGHT, TAP }, "a thumb wheel offers left, right and, with the tap capability, tap")
+  reset(wheel)
+  h:assert_eq(broadcast(wheel_callbacks, wheel, 2, 0, { 0x00, 0x10, 0, 0, 2, 0 }), nil,
+    "a thumb wheel that is not diverted reports no rotation")
+  reset(wheel, { frame(2, 0x2a, {}), frame(2, 0x1a, { 1, 0 }) })
+  wheel_callbacks.set_boolean(wheel, "thumbwheel_diversion", true)
+  reset(wheel)
+  h:assert_eq(clicked(broadcast(wheel_callbacks, wheel, 2, 0, { 0x00, 0x10, 0, 0, 1, 0 })), { RIGHT, RIGHT },
+    "diverted rotation is scaled by native / diverted resolution: 16 x 15 / 120 is two notches")
+  h:assert_eq(broadcast(wheel_callbacks, wheel, 2, 0, { 0xff, 0xfc, 0, 0, 2, 0 }), nil,
+    "a rotation short of a notch is carried")
+  h:assert_eq(clicked(broadcast(wheel_callbacks, wheel, 2, 0, { 0xff, 0xfc, 0, 0, 2, 0 })), { LEFT },
+    "the carried rotation completes a notch the other way")
+  h:assert_eq(clicked(broadcast(wheel_callbacks, wheel, 2, 0, { 0, 0, 0, 0, 0, 0x08 })), { TAP },
+    "a single tap on a wheel at rest is a tap")
+  h:assert_eq(broadcast(wheel_callbacks, wheel, 2, 0, { 0, 0, 0, 0, 3, 0x08 }), nil,
+    "a tap bit during a roll is the rolling finger, not a tap")
+  h:assert_eq(#wheel.transport.written, 0, "thumb wheel events write nothing")
+  wheel_callbacks.set_button_mapping(wheel, { cid = LEFT, base = { type = "scroll", axis = "horizontal", clicks = -1 },
+    shifted = { type = "native" } })
+  h:assert_eq(#wheel.transport.written, 0, "binding a thumb wheel direction writes nothing to the device")
+  wheel_callbacks.close(wheel)
+  h:assert_eq(requests(wheel, 2), { { 0x2a, 0, 0, 0 } }, "closing hands a diverted thumb wheel back to native reporting")
+  local left_wheel, _, left_callbacks = open({ 0x2150 }, { frame(2, 0x0a, { 0x00, 0x0f, 0x00, 0x0f, 0x00, 0x00 }),
+    frame(2, 0x1a, { 1, 0 }) })
+  h:assert_eq(clicked(broadcast(left_callbacks, left_wheel, 2, 0, { 0x00, 0x01, 0, 0, 1, 0x08 })), { LEFT },
+    "a wheel whose positive direction is left reports left; without the tap capability a tap is ignored")
+
+  local page1 = frame(2, 0x0a, { 0x82, 40, 0x80, 41, 0x82, 42, 0x80, 43, 0x80, 44, 0x80, 45, 0x80, 47, 0x80, 48 })
+  local gw, gw_result, gw_callbacks = open({ 0x6501 }, { page1, frame(2, 0x0a, { 0x83, 46 }), frame(2, 0x3a, { 0 }) })
+  h:assert_eq(requests(gw, 2), { { 0x0a, 0, 0, 0 }, { 0x0a, 0, 8, 0 }, { 0x3a, 0, 1, 0x04 } },
+    "the gesture table is read eight fields a page; gesture 46 is the third divertable gesture")
+  h:assert_eq({ keys(gw_result, "booleans"), cids(gw_result) }, { { "thumbwheel_diversion" }, { LEFT, RIGHT } },
+    "a gesture thumb wheel offers diversion and left/right")
+  reset(gw, { frame(2, 0x4a, {}), frame(2, 0x3a, { 0x04 }) })
+  gw_callbacks.set_boolean(gw, "thumbwheel_diversion", true)
+  h:assert_eq(requests(gw, 2, 4), { { 0x4a, 0, 1, 0x04, 0x04 }, { 0x3a, 0, 1, 0x04, 0 } },
+    "diversion writes the gesture's bit at its byte offset and is read back")
+  reset(gw, { frame(2, 0x4a, {}), frame(2, 0x3a, { 0x04 }) })
+  h:assert(fails(gw_callbacks.set_boolean, gw, "thumbwheel_diversion", false), "a kept diversion fails the write")
+  reset(gw)
+  h:assert_eq(clicked(broadcast(gw_callbacks, gw, 2, 0, { 0x23, 0x00, 0x03, 0xfe })), { LEFT, LEFT },
+    "a step report carries a signed step; negative is left")
+  h:assert_eq(clicked(broadcast(gw_callbacks, gw, 2, 0, { 0x23, 0x00, 0x03, 0x01 })), { RIGHT }, "positive is right")
+  h:assert_eq(broadcast(gw_callbacks, gw, 2, 0, { 0x11, 0x00, 0x03, 0x01 }), nil, "start and end reports carry no step")
+  h:assert_eq(#gw.transport.written, 0, "gesture events write nothing")
+  gw_callbacks.close(gw)
+  h:assert_eq(requests(gw, 2, 4), { { 0x4a, 0, 1, 0x04, 0 } }, "closing releases the gesture diversion")
+  local _, plain_gestures = open({ 0x6501 }, { frame(2, 0x0a, { 0x83, 45, 0x01, 0 }) })
+  h:assert_eq(keys(plain_gestures, "booleans"), {}, "a gesture table without gesture 46 offers nothing")
+  local both = open({ 0x2150, 0x6501 }, { wheel_info, frame(2, 0x1a, { 0, 0 }) })
+  h:assert_eq(#requests(both, 3), 0, "a device with the thumb wheel feature never uses the gesture table for it")
+
+  local cid_info = frame(2, 0x1a, { 0x00, 0xc3, 0x00, 0xc4, 0x30, 0, 0, 0, 0x01 })
+  local swipe, swipe_result, swipe_callbacks = open({ 0x1b04 }, { frame(2, 0x0a, { 1 }), cid_info,
+    frame(2, 0x2a, { 0x00, 0xc3, 0x00 }) })
+  h:assert_eq(requests(swipe, 2)[3], { 0x2a, 0x00, 0xc3, 0 }, "the raw-XY control's reporting is read")
+  h:assert_eq(cids(swipe_result), { 0x00c3, 0xf011, 0xf012, 0xf013, 0xf014, 0xf015 },
+    "a raw-XY control adds gesture up, down, left, right and tap")
+  h:assert_eq(booleans(swipe_callbacks, swipe).gestures, false, "gestures start off")
+  reset(swipe, { frame(2, 0x3a, {}), frame(2, 0x2a, { 0x00, 0xc3, 0x11 }) })
+  swipe_callbacks.set_boolean(swipe, "gestures", true)
+  h:assert_eq(requests(swipe, 2), { { 0x3a, 0x00, 0xc3, 0x33 }, { 0x2a, 0x00, 0xc3, 0 } },
+    "gestures divert the control with raw XY and are read back")
+  reset(swipe)
+  local press = broadcast(swipe_callbacks, swipe, 2, 0, { 0x00, 0xc3 })
+  h:assert_eq({ press.button_events.pressed, clicked(press) }, { {}, nil }, "the gesture control itself is not a button press")
+  h:assert_eq(clicked(broadcast(swipe_callbacks, swipe, 2, 1, { 0x00, 0x0a, 0xff, 0xc4 })), { 0xf011 },
+    "upward travel past the threshold is a swipe up")
+  h:assert_eq(broadcast(swipe_callbacks, swipe, 2, 1, { 0x00, 0x00, 0xff, 0x00 }), nil, "one swipe per hold")
+  h:assert_eq(clicked(broadcast(swipe_callbacks, swipe, 2, 0, {})), nil, "releasing after a swipe is no tap")
+  broadcast(swipe_callbacks, swipe, 2, 0, { 0x00, 0xc3 })
+  h:assert_eq(clicked(broadcast(swipe_callbacks, swipe, 2, 1, { 0x00, 0x46, 0x00, 0x10 })), { 0xf014 },
+    "rightward travel is a swipe right")
+  broadcast(swipe_callbacks, swipe, 2, 0, {})
+  broadcast(swipe_callbacks, swipe, 2, 0, { 0x00, 0xc3 })
+  h:assert_eq(broadcast(swipe_callbacks, swipe, 2, 1, { 0x00, 0x3c, 0x00, 0x3c }), nil, "a diagonal is no swipe")
+  h:assert_eq(clicked(broadcast(swipe_callbacks, swipe, 2, 0, {})), { 0xf015 }, "a hold without a swipe is a tap")
+  h:assert_eq(#swipe.transport.written, 0, "gesture events write nothing")
+  swipe_callbacks.set_button_mapping(swipe, { cid = 0xf011, base = { type = "media_key", key = "next" },
+    shifted = { type = "native" } })
+  h:assert_eq(#swipe.transport.written, 0, "binding a gesture direction diverts nothing on the device")
+  reset(swipe, { frame(2, 0x3a, {}) })
+  swipe_callbacks.set_button_mapping(swipe, { cid = 0x00c3, base = { type = "disable" }, shifted = { type = "native" } })
+  h:assert_eq(requests(swipe, 2), { { 0x3a, 0x00, 0xc3, 0x33 } }, "remapping the gesture control keeps raw XY on")
+  reset(swipe, { frame(2, 0x3a, {}), frame(2, 0x2a, { 0x00, 0xc3, 0x01 }) })
+  swipe_callbacks.set_boolean(swipe, "gestures", false)
+  h:assert_eq(requests(swipe, 2)[1], { 0x3a, 0x00, 0xc3, 0x23 }, "turning gestures off keeps a remapped control diverted")
+  reset(swipe, { frame(2, 0x3a, {}), frame(2, 0x2a, { 0x00, 0xc3, 0x11 }) })
+  swipe_callbacks.set_boolean(swipe, "gestures", true)
+  reset(swipe, { frame(2, 0x3a, {}) })
+  swipe_callbacks.close(swipe)
+  h:assert_eq(requests(swipe, 2), { { 0x3a, 0x00, 0xc3, 0x23 } }, "closing turns raw XY off")
+
+  local before = #logged
+  local leds, leds_result, leds_callbacks = open({ 0x1300 }, { frame(2, 0x0a, { 2 }),
+    frame(2, 0x1a, { 0, 2, 1, 0x00, 0x03, 1 }), frame(2, 0x1a, { 1, 9, 1, 0x00, 0x02, 0 }), frame(2, 0x2a, { 0 }) })
+  h:assert_eq(requests(leds, 2), { { 0x0a, 0, 0, 0 }, { 0x1a, 0, 0, 0 }, { 0x1a, 1, 0, 0 }, { 0x2a, 0, 0, 0 } },
+    "LED control reads the count, each LED's info and the software-control state")
+  h:assert_eq(#logged, before + 1, "an unknown LED kind is logged")
+  local dpi_led, other_led = control(leds_result, "choices", "led_0"), control(leds_result, "choices", "led_1")
+  h:assert_eq({ dpi_led.label, #dpi_led.options, other_led.label, other_led.options[1].id },
+    { "DPI LED", 2, "LED 2", "on" }, "each LED offers the states its capabilities name")
+  h:assert_eq(booleans(leds_callbacks, leds).led_software_control, false, "software control starts as read")
+  reset(leds)
+  h:assert(fails(leds_callbacks.set_choice, leds, "led_0", 1) and #leds.transport.written == 0,
+    "an LED is not written while the firmware controls it")
+  reset(leds, { frame(2, 0x3a, {}), frame(2, 0x2a, { 1 }) })
+  leds_callbacks.set_boolean(leds, "led_software_control", true)
+  h:assert_eq(requests(leds, 2), { { 0x3a, 1, 0, 0 }, { 0x2a, 0, 0, 0 } }, "software control is written and read back")
+  reset(leds, { frame(2, 0x5a, {}) })
+  leds_callbacks.set_choice(leds, "led_0", 1)
+  h:assert_eq(requests(leds, 2), { { 0x5a, 0, 0x00, 0x02 } }, "an LED state is its index and a big-endian state")
+  h:assert_eq(leds_callbacks.read_status(leds).choices.led_0, 1, "the acknowledged state is kept")
+  reset(leds, { frame(2, 0x3a, {}), frame(2, 0x2a, { 1 }) })
+  h:assert(fails(leds_callbacks.set_boolean, leds, "led_software_control", false),
+    "a device that keeps software control fails the write")
+  reset(leds)
+  leds_callbacks.close(leds)
+  h:assert_eq(requests(leds, 2), { { 0x3a, 0, 0, 0 } }, "closing hands the LEDs back to the firmware")
+  reset(leds, { frame(2, 0x3a, {}), frame(2, 0x2a, { 0 }) })
+  leds_callbacks.set_boolean(leds, "led_software_control", false)
+  h:assert_eq(leds_callbacks.read_status(leds).choices, nil, "handing the LEDs back forgets their states")
+  reset(leds)
+  leds_callbacks.close(leds)
+  h:assert_eq(#leds.transport.written, 0, "LEDs the plugin never took are left alone on close")
+
+  local function light_reads(on, brightness, kelvin)
+    return { frame(2, 0x0a, { on }), frame(2, 0x3a, { 0, brightness }), frame(2, 0x8a, { kelvin >> 8, kelvin & 0xff }) }
+  end
+  local light, light_result, light_callbacks = open({ 0x1990 }, joined({
+    frame(2, 0x2a, { 0x01, 0x00, 20, 0x00, 250, 0x00, 1, 0 }),
+    frame(2, 0x7a, { 0x01, 0x0a, 0x8c, 0x19, 0x64, 0x00, 100, 0 }) }, light_reads(1, 100, 4500)))
+  h:assert_eq(requests(light, 2), { { 0x2a, 0, 0, 0 }, { 0x7a, 0, 0, 0 }, { 0x0a, 0, 0, 0 }, { 0x3a, 0, 0, 0 },
+    { 0x8a, 0, 0, 0 } }, "illumination reads both ranges, then the state, brightness and colour temperature")
+  local temperature = control(light_result, "ranges", "light_temperature")
+  h:assert_eq({ temperature.min, temperature.max, temperature.step, light_result.ranges.light_temperature },
+    { 2700, 6500, 100, 4500 }, "the colour temperature range comes from its info")
+  h:assert_eq({ control(light_result, "ranges", "light_brightness").max, light_result.ranges.light_brightness },
+    { 250, 100 }, "the brightness range comes from its info")
+  h:assert_eq(booleans(light_callbacks, light).light, true, "the light state is bit 0")
+  reset(light, joined({ frame(2, 0x9a, {}) }, light_reads(1, 100, 4600)))
+  light_callbacks.set_range(light, "light_temperature", 4620)
+  h:assert_eq(requests(light, 2)[1], { 0x9a, 0x11, 0xf8, 0 }, "a colour temperature snaps to the step and is big-endian")
+  h:assert_eq(#requests(light, 2), 4, "the write is read back")
+  reset(light, joined({ frame(2, 0x4a, {}) }, light_reads(1, 100, 4600)))
+  h:assert(fails(light_callbacks.set_range, light, "light_brightness", 200), "a kept brightness fails the write")
+  reset(light, joined({ frame(2, 0x1a, {}) }, light_reads(0, 100, 4600)))
+  light_callbacks.set_boolean(light, "light", false)
+  h:assert_eq(requests(light, 2)[1], { 0x1a, 0, 0, 0 }, "the light is switched with fn 1")
+  reset(light, light_reads(1, 180, 3000))
+  h:assert(broadcast(light_callbacks, light, 2, 1, { 0, 180 }).state_changed, "a brightness event reports a change")
+  h:assert_eq({ #requests(light, 2), light_callbacks.read_status(light).ranges.light_brightness,
+    booleans(light_callbacks, light).light }, { 3, 180, true }, "an event re-reads the light and writes nothing")
+  reset(light)
+  h:assert_eq({ broadcast(light_callbacks, light, 2, 3, { 0, 200 }), #light.transport.written }, { nil, 0 },
+    "an effective-maximum event is not a light change")
+  local _, dim = open({ 0x1990 }, joined({ frame(2, 0x2a, { 0x01, 0x00, 1, 0x00, 100, 0x00, 1, 0 }),
+    frame(2, 0x7a, {}) }, { frame(2, 0x0a, { 0 }), frame(2, 0x3a, { 0, 50 }), frame(2, 0x8a, {}) }))
+  h:assert_eq(keys(dim, "ranges"), { "light_brightness" }, "a light without colour temperature offers only brightness")
+  local litra = { match = { vid = 0x046d, pid = 0xc900, usage_page = 0xff43, usage = 0x0202, vendor_wide = true },
+    transport = fake_transport(joined({ wire_frame(0x11, 0xff, 0x00, 0x0a, { 1 }) }, feature_table(0xff, 1, { 0x0001, 0x1990 }),
+      { frame(2, 0x2a, { 0x01, 0x00, 20, 0x00, 250, 0x00, 1, 0 }), frame(2, 0x7a, { 0x01, 0x0a, 0x8c, 0x19, 0x64, 0x00, 100, 0 }) },
+      light_reads(0, 20, 2700))) }
+  local litra_result = plugin().initialize(litra)
+  h:assert_eq({ litra_result.ok, litra_result.capabilities }, { true, { "controls" } },
+    "a Litra light is driven through its illumination feature")
+
+  local sun, sun_result, sun_callbacks = open({ 0x4301 }, { frame(2, 0x0a, {}) })
+  h:assert_eq(requests(sun, 2), { { 0x0a, 1, 1, 0 } }, "the solar dashboard asks for one light report at start")
+  h:assert_eq({ sun_result.capabilities, control(sun_result, "ranges", "solar_light_level").read_only,
+    keys(sun_result, "actions") }, { { "battery", "controls" }, true, { "solar_measure" } },
+    "solar exposes a battery, a read-only light level and a measure action")
+  h:assert_eq(sun_callbacks.get_batteries(sun), {}, "no battery is known before the first report")
+  reset(sun)
+  h:assert(broadcast(sun_callbacks, sun, 2, 1, { 80, 0x01, 0x2c }).state_changed, "a light report is a change")
+  h:assert_eq(#sun.transport.written, 0, "a solar report writes nothing")
+  local cell = sun_callbacks.get_batteries(sun)[1]
+  h:assert_eq({ cell.level, cell.status, sun_callbacks.read_status(sun).ranges.solar_light_level },
+    { 80, "charging", 300 }, "the report carries the battery level and the lux; over 200 lux charges")
+  broadcast(sun_callbacks, sun, 2, 0, { 60, 0x00, 0x32 })
+  h:assert_eq(sun_callbacks.get_batteries(sun)[1].status, "discharging", "a battery report in dim light discharges")
+  before = #logged
+  broadcast(sun_callbacks, sun, 2, 2, { 150, 0x00, 0x32 })
+  h:assert_eq({ #logged, sun_callbacks.get_batteries(sun)[1].level }, { before + 1, 60 },
+    "a level above 100 is logged and ignored")
+  reset(sun, { frame(2, 0x1a, {}) })
+  sun_callbacks.set_choice(sun, "solar_led", 3)
+  h:assert_eq({ requests(sun, 2), sun_callbacks.read_status(sun).choices.solar_led }, { { { 0x1a, 3, 0, 0 } }, 3 },
+    "the status LED is written and the acknowledged colour kept")
+  reset(sun, { frame(2, 0x0a, {}) })
+  sun_callbacks.trigger_action(sun, "solar_measure")
+  h:assert_eq(requests(sun, 2), { { 0x0a, 1, 1, 0 } }, "measuring asks for a light report")
+
+  local function persisted(cid, action, value, status)
+    return frame(2, 0x3a, { cid >> 8, cid & 0xff, 0xff, action, value >> 8, value & 0xff, 0, status })
+  end
+  local keep, keep_result, keep_callbacks = open({ 0x1c00 }, { frame(2, 0x1a, { 2, 3 }),
+    frame(2, 0x2a, { 0x00, 0x52 }), frame(2, 0x2a, { 0x00, 0x53 }) })
+  h:assert_eq(requests(keep, 2), { { 0x1a, 0, 0, 0 }, { 0x2a, 0, 0xff, 0 }, { 0x2a, 1, 0xff, 0 } },
+    "persistent remap reads the count and each control id for the current host")
+  h:assert_eq(cids(keep_result), { 0x52, 0x53 }, "its controls are remappable buttons")
+  reset(keep, { frame(2, 0x4a, {}), persisted(0x52, 0x07, 0xcd, 1) })
+  keep_callbacks.set_button_mapping(keep, { cid = 0x52, base = { type = "media_key", key = "play" },
+    shifted = { type = "native" } })
+  h:assert_eq(requests(keep, 2, 7), { { 0x4a, 0x00, 0x52, 0xff, 0x07, 0x00, 0xcd, 0 },
+    { 0x3a, 0x00, 0x52, 0xff, 0, 0, 0, 0 } }, "a media key is a consumer-control action, read back")
+  reset(keep, { frame(2, 0x4a, {}), persisted(0x53, 0x02, 0x08, 1) })
+  keep_callbacks.set_button_mapping(keep, { cid = 0x53, base = { type = "mouse_button", btn = "back" },
+    shifted = { type = "native" } })
+  h:assert_eq(requests(keep, 2, 6)[1], { 0x4a, 0x00, 0x53, 0xff, 0x02, 0x00, 0x08 }, "a mouse button is its mask")
+  reset(keep, { frame(2, 0x4a, {}), persisted(0x53, 0x06, 0xffff, 1) })
+  keep_callbacks.set_button_mapping(keep, { cid = 0x53, base = { type = "scroll", axis = "horizontal", clicks = -1 },
+    shifted = { type = "native" } })
+  h:assert_eq(requests(keep, 2, 6)[1], { 0x4a, 0x00, 0x53, 0xff, 0x06, 0xff, 0xff }, "a horizontal scroll is a pan step")
+  reset(keep, { frame(2, 0x4a, {}), persisted(0x53, 0x00, 0, 1) })
+  keep_callbacks.set_button_mapping(keep, { cid = 0x53, base = { type = "disable" }, shifted = { type = "native" } })
+  h:assert_eq(requests(keep, 2, 6)[1], { 0x4a, 0x00, 0x53, 0xff, 0x00, 0x00, 0x00 }, "disabling stores the empty action")
+  reset(keep, { frame(2, 0x4a, {}), persisted(0x53, 0x07, 0xcd, 1) })
+  h:assert(fails(keep_callbacks.set_button_mapping, keep, { cid = 0x53, base = { type = "mouse_button", btn = "left" },
+    shifted = { type = "native" } }), "a control that keeps another action fails the write")
+  reset(keep)
+  h:assert(fails(keep_callbacks.set_button_mapping, keep, { cid = 0x53, base = { type = "command", cmd = "x", args = {} },
+    shifted = { type = "native" } }) and #keep.transport.written == 0, "an action the device cannot store is refused")
+  h:assert(fails(keep_callbacks.set_button_mapping, keep, { cid = 0x53, base = { type = "native" },
+    shifted = { type = "disable" } }) and #keep.transport.written == 0, "a shifted action is refused")
+  reset(keep, { frame(2, 0x5a, {}), persisted(0x52, 0x00, 0, 0) })
+  keep_callbacks.reset_button_mapping(keep, 0x52)
+  h:assert_eq(requests(keep, 2), { { 0x5a, 0x00, 0x52, 0xff }, { 0x3a, 0x00, 0x52, 0xff } },
+    "resetting restores the default action and reads it back")
+  reset(keep, { frame(2, 0x5a, {}), persisted(0x53, 0x00, 0, 1) })
+  h:assert(fails(keep_callbacks.reset_button_mapping, keep, 0x53), "a control still remapped after a reset fails")
+  local preferred = open({ 0x1b04, 0x1c00 }, { frame(2, 0x0a, { 0 }) })
+  h:assert_eq(#requests(preferred, 3), 0, "REPROG_CONTROLS_V4 is preferred over persistent remap")
+end
+
 local function mx_settings_tests(h)
   local frame = direct_frame
   local function open(codes, replies, options)
@@ -1771,8 +2021,10 @@ local function mx_settings_tests(h)
   local preferred = open({ 0x2111, 0x2110 }, { frame(2, 0x0a, { 0 }), frame(2, 0x1a, { 2, 30, 0 }) })
   h:assert_eq({ #requests(preferred, 2), #requests(preferred, 3) }, { 2, 0 }, "SmartShift Enhanced is preferred over SmartShift")
 
-  local wheel, wheel_result, wheel_callbacks = open({ 0x2150 }, { frame(2, 0x1a, { 0, 0 }) })
-  h:assert_eq(requests(wheel, 2), { { 0x1a, 0, 0, 0 } }, "the thumb wheel reads its status with fn 1")
+  local wheel_info = frame(2, 0x0a, { 0x00, 0x0f, 0x00, 0x78, 0x01, 0x08 })
+  local wheel, wheel_result, wheel_callbacks = open({ 0x2150 }, { wheel_info, frame(2, 0x1a, { 0, 0 }) })
+  h:assert_eq(requests(wheel, 2), { { 0x0a, 0, 0, 0 }, { 0x1a, 0, 0, 0 } },
+    "the thumb wheel reads its info with fn 0 and its status with fn 1")
   h:assert_eq(keys(wheel_result, "booleans"), { "thumbwheel_invert", "thumbwheel_diversion" },
     "the thumb wheel exposes direction and diversion")
   reset(wheel, { frame(2, 0x2a, {}), frame(2, 0x1a, { 0, 1 }) })
@@ -2054,12 +2306,14 @@ local function mx_settings_tests(h)
     frame(2, 0x1a, { 0x00, 0x00, 0x01, 0x00, 0x02, 0x00, 0x00, 0x80 }), frame(2, 0x2a, { 0x01, 0x00 }) })
   h:assert(control(stiff, "ranges", "force_threshold_0").read_only, "a button without the changeable bit is read-only")
 
-  local mixed, mixed_result = open({ 0x2150, 0x4220 }, { wire_frame(0x11, 0xff, 0xff, 2, { 0x1a, 0x07 }),
+  local mixed, mixed_result = open({ 0x2150, 0x4220 }, { wire_frame(0x11, 0xff, 0xff, 2, { 0x0a, 0x07 }),
     frame(3, 0x0a, { 0 }) })
   h:assert(mixed_result.ok and control(mixed_result, "booleans", "caps_lock") ~= nil
     and control(mixed_result, "booleans", "thumbwheel_invert") == nil,
     "a setting the device refuses is left out and the others stay")
   h:assert_eq(#requests(mixed, 3), 1, "the next setting is still read")
+  new_feature_tests(h, { open = open, requests = requests, reset = reset, control = control, keys = keys,
+    booleans = booleans, fails = fails, broadcast = broadcast, logged = logged })
   local quiet_status = plugin().read_status({})
   h:assert_eq({ quiet_status.ranges, quiet_status.choices }, { nil, nil }, "a device without settings reports none")
   log = original_log

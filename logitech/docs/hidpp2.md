@@ -63,7 +63,7 @@ A receiver answers for a sleeping slot with a zeroed record rather than an error
 
 ### Feature codes
 
-ROOT `0x0000`, FEATURE_SET `0x0001`, DEVICE_INFORMATION `0x0003`, DEVICE_NAME `0x0005`, DEVICE_FRIENDLY_NAME `0x0007`, BATTERY_VOLTAGE `0x1001`, UNIFIED_BATTERY `0x1004`, WIRELESS_DEVICE_STATUS `0x1D4B`, ADC_MEASUREMENT `0x1F20`, HIRES_WHEEL `0x2121`, ADJUSTABLE_DPI `0x2201`, FN_MULTI_HOST `0x40A3`, HOSTS_INFO `0x1815`, KEYBOARD_LAYOUT_2 `0x4540`, REPROG_CONTROLS_V4 `0x1b04`, BRIGHTNESS_CONTROL `0x8040`, REPORT_RATE `0x8060`, EXT_REPORT_RATE `0x8061`, RGB_EFFECTS `0x8071`, PER_KEY_LIGHTING_V2 `0x8081`, GKEY `0x8010`, ONBOARD_PROFILES `0x8100`, MOUSE_BUTTON_SPY `0x8110`, SIDETONE `0x8300`, EQUALIZER `0x8310`. PROFILE_MANAGEMENT `0x8101`, FULL_KEY_CUSTOMIZATION `0x1b05`, CONTROL_LIST `0x1b10`.
+ROOT `0x0000`, FEATURE_SET `0x0001`, DEVICE_INFORMATION `0x0003`, DEVICE_NAME `0x0005`, DEVICE_FRIENDLY_NAME `0x0007`, BATTERY_VOLTAGE `0x1001`, UNIFIED_BATTERY `0x1004`, WIRELESS_DEVICE_STATUS `0x1D4B`, ADC_MEASUREMENT `0x1F20`, HIRES_WHEEL `0x2121`, ADJUSTABLE_DPI `0x2201`, FN_MULTI_HOST `0x40A3`, HOSTS_INFO `0x1815`, KEYBOARD_LAYOUT_2 `0x4540`, REPROG_CONTROLS_V4 `0x1b04`, BRIGHTNESS_CONTROL `0x8040`, REPORT_RATE `0x8060`, EXT_REPORT_RATE `0x8061`, RGB_EFFECTS `0x8071`, PER_KEY_LIGHTING_V2 `0x8081`, GKEY `0x8010`, ONBOARD_PROFILES `0x8100`, MOUSE_BUTTON_SPY `0x8110`, SIDETONE `0x8300`, EQUALIZER `0x8310`. PROFILE_MANAGEMENT `0x8101`, FULL_KEY_CUSTOMIZATION `0x1b05`, CONTROL_LIST `0x1b10`, PERSISTENT_REMAPPABLE_ACTION `0x1c00`, LED_CONTROL `0x1300`, ILLUMINATION `0x1990`, THUMBWHEEL `0x2150`, SOLAR_DASHBOARD `0x4301`, GESTURE_2 `0x6501`.
 
 ### DEVICE_INFORMATION (`0x0003`)
 
@@ -333,10 +333,64 @@ The values are volatile: the device forgets them when it powers down. The plugin
 
 | Function | Bytes sent | Params | Notes |
 |----------|-----------|--------|-------|
+| getThumbwheelInfo (`0x00`) | `11 dd fi 01 ··` | none | reply `[native_be, diverted_be, direction, caps]`: bytes 0–1 native resolution, 2–3 diverted resolution, byte 4 bit 0 = positive rotation is right/front, byte 5 bit 3 = single tap |
 | getThumbwheelStatus (`0x10`) | `11 dd fi 11 ··` | none | reply `[mode, flags]`; mode `0` native HID, `1` diverted to HID++; flags bit 0 = direction inverted |
 | setThumbwheelReporting (`0x20`) | `11 dd fi 21 <mode> <invert> 00 ··` | `[mode, invert]` | ack; the status is read back |
+| event (`0x00`, software ID 0) | | | `[rotation_be (signed), time_be, status, flags]`; status `0` inactive, `1` start, `2` active, `3` stop; flags bit 3 = single tap |
 
-Booleans `thumbwheel_invert` and `thumbwheel_diversion`. Diverted rotation events are not decoded, so a diverted thumb wheel sends nothing the host acts on.
+Booleans `thumbwheel_invert` and `thumbwheel_diversion`. While diverted, rotation arrives as events and becomes the synthetic buttons *Thumb Wheel Left* (`0xf001`) and *Thumb Wheel Right* (`0xf002`), plus *Thumb Wheel Tap* (`0xf003`) with the single-tap capability (see [synthetic buttons](#synthetic-buttons)). Rotation is scaled by native ÷ diverted resolution; every whole native unit is one click, and the remainder carries until the next `start` report. A tap counts only in an `inactive` report: a tap bit during a roll is the finger that rolled the wheel. A resolution of `0` is logged once and taken as 1:1. Closing the device hands a diverted wheel back to native reporting. The event path writes nothing. Unverified on hardware.
+
+#### GESTURE_2 (`0x6501`) thumb wheel - `lib/hidpp2/gestures.lua`
+
+Older MX mice without THUMBWHEEL report their thumb wheel as gesture 46 of this feature. A device with `0x2150` never uses it.
+
+| Function | Bytes sent | Params | Notes |
+|----------|-----------|--------|-------|
+| getGestureDescriptors (`0x00`) | `11 dd fi 01 <index_be> 00 ··` | `[field index]` | reply: eight 2-byte fields `[flags, id]` from that index; flags `0x01` ends the table, bit 7 marks a gesture, bit 1 a divertable one |
+| getDiverted (`0x30`) | `11 dd fi 31 <offset> 01 <mask> ··` | `[byte offset, count, mask]` | reply byte 0 & mask = diverted |
+| setDiverted (`0x40`) | `11 dd fi 41 <offset> 01 <mask> <value> ··` | `[byte offset, count, mask, value]` | read back with `0x30` |
+| event (`0x00`, software ID 0) | | | a step report is `23 00 03 <step>`, the step a signed byte, positive = right; `11 …` and `31 …` mark the start and end of a roll |
+
+The table is read eight fields a page, at most 1024 fields. Gesture 46's diversion index counts the divertable gestures before it; the bit is `1 << (index & 7)` at byte offset `index >> 3`. A gesture 46 that is not divertable is left out. Boolean `thumbwheel_diversion`; while diverted, each step is one click of *Thumb Wheel Left* or *Thumb Wheel Right*. Closing the device releases the diversion. The other gestures of the table carry no documented event layout and are not offered. Unverified on hardware.
+
+#### LED_CONTROL (`0x1300`) - `lib/hidpp2/leds.lua`
+
+| Function | Bytes sent | Params | Notes |
+|----------|-----------|--------|-------|
+| getLedCount (`0x00`) | `11 dd fi 01 ··` | none | reply byte 0 = LED count |
+| getLedInfo (`0x10`) | `11 dd fi 11 <index> ··` | `[index]` | reply `[index, kind, physical LEDs, caps_be, nv caps]`; kind `1` battery, `2` DPI, `3` profile, `4` logo, `5` status; caps bit 0 = can be off, bit 1 = can be on |
+| getSwControl (`0x20`) | `11 dd fi 21 ··` | none | reply byte 0 ≠ 0 = software controls the LEDs |
+| setSwControl (`0x30`) | `11 dd fi 31 <0/1> ··` | `[on]` | read back with `0x20` |
+| setLedState (`0x50`) | `11 dd fi 51 <index> <state_be> ··` | `[index, state]` | state `0x0001` off, `0x0002` on |
+
+Boolean `led_software_control`, read from the device and never set by the plugin on its own: while it is off the firmware shows its own indications (battery, DPI). One choice `led_<index>` per LED that supports a state, offering the states its capabilities name; a write while the firmware controls the LEDs is refused. There is no state getter: an LED write is confirmed by its acknowledgement and the written state is kept by the plugin, and forgotten when software control ends. A plugin that took software control hands it back on close. An unknown kind is logged once and the LED is named by its number. Unverified on hardware.
+
+#### ILLUMINATION (`0x1990`) - `lib/hidpp2/illumination.lua`
+
+| Function | Bytes sent | Params | Notes |
+|----------|-----------|--------|-------|
+| getIllumination (`0x00`) | `11 dd fi 01 ··` | none | reply byte 0 bit 0 = on |
+| setIllumination (`0x10`) | `11 dd fi 11 <0/1> ··` | `[on]` | read back |
+| getBrightnessInfo (`0x20`) | `11 dd fi 21 ··` | none | reply `[caps, min_be, max_be, resolution_be, levels]` |
+| getBrightness (`0x30`) | `11 dd fi 31 ··` | none | reply BE-u16 |
+| setBrightness (`0x40`) | `11 dd fi 41 <value_be> ··` | value | read back |
+| getColorTemperatureInfo (`0x70`) | `11 dd fi 71 ··` | none | as getBrightnessInfo |
+| getColorTemperature (`0x80`) | `11 dd fi 81 ··` | none | reply BE-u16, kelvin |
+| setColorTemperature (`0x90`) | `11 dd fi 91 <value_be> ··` | value | read back |
+
+Boolean `light`, ranges `light_brightness` and `light_temperature` with the minimum, maximum and resolution (step) the info functions report; a value is snapped to the step before the write. A control whose info reports no range is left out; a range with a maximum below its minimum is logged once. Every write re-reads the state, brightness and colour temperature. Events with software ID 0 and function `0` (state), `1` (brightness) or `2` (colour temperature), which the light's own buttons cause, re-read all three; functions `3` and `4` (effective maximum, clamping) are not light changes. Unverified on hardware.
+
+This is the feature behind Litra Glow (`0xc900`) and Litra Beam (`0xc901`) lights on their `0xff43/0x0202` collection; the vendor-wide entry reaches them. Their legacy write-only reports (`11 ff 04 1c|4c|9c …`) are this feature at index 4, functions 1, 4 and 9. Published ranges for these lights are 20–250 lm (Glow) and 30–400 lm (Beam) and 2700–6500 K in 100 K steps; the plugin takes the ranges from the light itself.
+
+#### SOLAR_DASHBOARD (`0x4301`) - `lib/hidpp2/solar.lua`
+
+| Function | Bytes sent | Params | Notes |
+|----------|-----------|--------|-------|
+| setLightMeasure (`0x00`) | `11 dd fi 01 <reports> <period> ··` | `[report count, period s]` | the plugin asks for one report, `[1, 1]` |
+| setLed (`0x10`) | `11 dd fi 11 <colour> ··` | `[colour]` | `0` off, `1` red, `2` orange, `3` green |
+| events (`0x00` battery, `0x10` light measure, `0x20` light-check button), software ID 0 | | | `[battery %, lux_be]` |
+
+The feature has no getters: the battery level and the light level arrive only in events. The plugin asks for one report at initialization, and the action `solar_measure` asks again. Each event updates the battery capability (charging above 200 lux, discharging otherwise, as Solaar does for the K750) and the read-only range `solar_light_level`; a level above 100 is logged once and ignored. The choice `solar_led` is confirmed by its acknowledgement and kept by the plugin. The event path writes nothing. Unverified on hardware.
 
 #### CROWN (`0x4600`) - `lib/hidpp2/wheel.lua`
 
@@ -601,6 +655,34 @@ The **older** LED effect-type system, used by devices that predate `0x8071` RGB_
 | setCidReporting (`0x30`) | `11 dd fi 31 <cid_hi cid_lo flags 00 …0>` | 16-byte block (`encode_set_cid_reporting`) | flags bit 0 (`0x01`) = divert, bit 1 (`0x02`) = update-valid; remap target zero (unchanged) |
 
 **setCidReporting 16-byte block:** bytes 0–1 = CID (BE), byte 2 = flags (`0x03` enables temporary diversion, `0x02` disables it), bytes 3–15 = `0x00` (remap target zero leaves the current target unchanged). Divert only takes effect in host mode and only for controls whose getCidInfo flags have bit 5 set.
+
+**Gestures.** A divertable control whose getCidInfo additional flags (reply byte 8) have bit 0 set reports raw XY movement while held (the gesture button of MX mice); the first such control that is not virtual (flags bit 7) is used, else the first virtual one. The boolean `gestures` turns that on:
+
+| Function | Bytes sent | Notes |
+|----------|-----------|-------|
+| getCidReporting (`0x20`) | `11 dd fi 21 <cid_be> 00 ··` | reply `[cid_be, flags]`; flags bit 0 diverted, bit 4 raw XY |
+| setCidReporting (`0x30`) | `11 dd fi 31 <cid_be> 33 00 …` | divert + raw XY, each with its valid bit; off sends `22` (or `23` while the control is remapped) |
+| rawXY event (`0x10`, software ID 0) | | `[dx_be, dy_be]`, signed, +x right, +y down |
+
+While gestures are on the control itself is not reported as a button. The travel of each hold is summed; once the larger axis passes 50 units and is at least twice the other, one click of *Gesture Up*, *Down*, *Left* or *Right* (`0xf011`–`0xf014`) is reported, and nothing more until release. A hold that never commits is *Gesture Tap* (`0xf015`). A remap write on that control keeps raw XY on. Closing the device turns raw XY off. The event path writes nothing. Unverified on hardware.
+
+### Synthetic buttons
+
+Thumb-wheel and gesture input have no control id, so the plugin adds them to the `key_remap` buttons with ids from `0xf000` up, above every device control id. The host binds them like any button; each notch or gesture is reported as a `clicked` button event (a press and release). Binding one writes nothing to the device: diversion is switched only by `thumbwheel_diversion` and `gestures`.
+
+### PERSISTENT_REMAPPABLE_ACTION (`0x1c00`) - `lib/hidpp2/remap.lua`
+
+The remap backend of a device without REPROG_CONTROLS_V4, GKEY, MOUSE_BUTTON_SPY or FULL_KEY_CUSTOMIZATION. Host `0xff` is the current host.
+
+| Function | Bytes sent | Reply |
+|----------|-----------|-------|
+| getCount (`0x10`) | none | `[control count, host count]` |
+| getCidInfo (`0x20`) | `[index, ff, 00]` | `[cid_be]` |
+| getPersistentAction (`0x30`) | `[cid_be, ff]` | `[cid_be, host, action, value_be, modifiers, status]`; status bit 0 = remapped |
+| setPersistentAction (`0x40`) | `[cid_be, ff, action, value_be, modifiers]` | - |
+| resetPersistentAction (`0x50`) | `[cid_be, ff]` | - |
+
+Actions: `0x00` none, `0x01` keyboard, `0x02` mouse button (value = button mask, left = bit 0), `0x05` vertical and `0x06` horizontal roller (value = signed step), `0x07` consumer control (value = usage). The firmware performs the stored action itself and reports nothing, so a mapping is stored only for disable, a mouse button, a scroll and a media key; any other action, and any shifted action, is refused without a write. A keyboard action is not stored: the host's key chord carries a platform key code, not a HID usage. Every write is read back with getPersistentAction and fails when the device keeps another action; a reset fails while the status still reads remapped. The stored action persists in the device. Unverified on hardware.
 
 ### GKEY (`0x8010`) / MOUSE_BUTTON_SPY (`0x8110`)
 
