@@ -214,7 +214,11 @@ sinks if the worker exits unexpectedly.
 Optional callback for transport events. HID events contain
 `event.transport == "hid"`, `event.endpoint` (`primary` or `companion`), and the
 raw `event.report` string. Return `{ button_events = { pressed = {...}, released = {...} } }`
-to forward transitions to the host input engine. A dynamic root may define
+to forward transitions to the host input engine. `clicked = {...}` (API 1.1) lists
+buttons that were pressed and released again, such as wheel notches or gestures
+reported as buttons; each entry runs its action pressed then released, in order
+and after the `pressed`/`released` transitions, so a button listed twice runs
+twice. A dynamic root may define
 `event_source(event) -> index | 0 | false`: a positive index dispatches to that
 child, `0` or `nil` dispatches to the root, and `false` discards the report.
 
