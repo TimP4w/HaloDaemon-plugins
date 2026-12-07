@@ -47,6 +47,15 @@ local BRIGHTNESS_CONTROL = 0x8040
 
 local function bytes(...) return string.char(...) end
 
+local function unknown_value(dev, what, value)
+  dev.unknown_values = dev.unknown_values or {}
+  local key = what .. "=" .. value
+  if dev.unknown_values[key] then return end
+  dev.unknown_values[key] = true
+  local devnum = dev.hidpp and dev.hidpp.devnum or tonumber(dev.match and dev.match.key) or DIRECT
+  log(string.format("logitech: device 0x%02x reported unknown %s 0x%02x", devnum, what, value))
+end
+
 local function packet(devnum, sub_id, address, payload, long)
   local size, report = long and 20 or 7, long and LONG or SHORT
   local out = bytes(report, devnum, sub_id, address) .. (payload or "")
@@ -225,11 +234,15 @@ for _, family in ipairs(RECEIVER_FAMILIES) do
   end
 end
 
-local PAIRED_KINDS = { [1] = "keyboard", [2] = "mouse", [3] = "keyboard", [8] = "mouse", [9] = "mouse",
+local PAIRED_KINDS = { [0] = "other", [1] = "keyboard", [2] = "mouse", [3] = "keyboard", [4] = "other",
+  [7] = "other", [8] = "mouse", [9] = "mouse", [0x0a] = "other", [0x0b] = "other", [0x0c] = "other",
   [0x0d] = "headset" }
 
-local function paired_device_type(kind)
-  return kind and PAIRED_KINDS[kind & 0x0f] or "other"
+local function paired_device_type(dev, kind)
+  if not kind then return "other" end
+  local device_type = PAIRED_KINDS[kind & 0x0f]
+  if not device_type then unknown_value(dev, "paired device kind", kind & 0x0f) end
+  return device_type or "other"
 end
 
 local function feature_index(dev, devnum, code)
@@ -329,7 +342,7 @@ local function branded(reported)
 end
 
 local function receiver_children(dev)
-  return hidpp1.receiver_children(dev, branded, paired_device_type)
+  return hidpp1.receiver_children(dev, branded, function(kind) return paired_device_type(dev, kind) end)
 end
 
 -- Receiver information (0x02B5 selector 0x03): bytes 2-5 serial, byte 7 the
@@ -365,8 +378,9 @@ local function voltage_percent(mv)
   return 0
 end
 
+local UNIFIED_LEVELS = { [8] = 100, [4] = 50, [2] = 20, [1] = 5 }
 local ADC_STATUS = { [0x01] = "discharging", [0x03] = "charging", [0x07] = "charging" }
-local VOLTAGE_CHARGE_STATUS = { [0] = "charging", [1] = "charging" }
+local VOLTAGE_CHARGE_STATUS = { [0] = "charging", [1] = "charging", [2] = "unknown" }
 
 local function battery_reading(dev)
   local state = dev.hidpp
@@ -378,9 +392,12 @@ local function battery_reading(dev)
     local level = reply:byte(1)
     if level then
       if level == 0 then
-        level = ({ [8] = 100, [4] = 50, [2] = 20, [1] = 5 })[reply:byte(2)] or 0
+        local coarse = reply:byte(2) or 0
+        level = UNIFIED_LEVELS[coarse]
+        if not level then unknown_value(dev, "battery level", coarse); level = 0 end
       end
       local status = reply:byte(3) or 0
+      if status > 7 then unknown_value(dev, "battery status", status) end
       return math.min(level, 100), status > 4 and "unknown" or (status > 0 and "charging" or "discharging")
     end
   end
@@ -396,12 +413,15 @@ local function battery_reading(dev)
   if adc and (flags & 0x01) == 0 then return nil end
   local status
   if adc then
-    status = ADC_STATUS[flags] or "unknown"
+    status = ADC_STATUS[flags]
+    if not status then unknown_value(dev, "battery flags", flags) end
   elseif (flags & 0x80) == 0 then
     status = "discharging"
   else
-    status = VOLTAGE_CHARGE_STATUS[flags & 0x07] or "unknown"
+    status = VOLTAGE_CHARGE_STATUS[flags & 0x07]
+    if not status then unknown_value(dev, "battery charge status", flags & 0x07) end
   end
+  status = status or "unknown"
   return voltage_percent(mv), status
 end
 
@@ -457,7 +477,7 @@ local pm = halod.require("lib.hidpp2.profile_mgmt")({
 })
 local lighting = halod.require("lib.hidpp2.lighting")({
   bytes = bytes, packet = packet, request = request, feature = feature,
-  send_feature_packets = send_feature_packets, sw_id = SW_ID, retry = retry,
+  send_feature_packets = send_feature_packets, sw_id = SW_ID, retry = retry, unknown_value = unknown_value,
   rgb_effects = RGB_EFFECTS, color_led_effects = COLOR_LED_EFFECTS,
   per_key_lighting_v2 = PER_KEY_LIGHTING_V2,
   profile_management = PROFILE_MANAGEMENT, pm = pm,
@@ -472,10 +492,14 @@ local write_per_key_pairs = lighting.write_per_key_pairs
 local write_rgb_zone = lighting.write_rgb_zone
 local restore_rgb_control = lighting.restore_rgb_control
 local profile_managed = lighting.profile_managed
+local KEYBOARD_COUNTRIES = { [1] = "u_s", [13] = "c_h", [14] = "i_t" }
+
 local function keyboard_layout(dev)
   if not dev.hidpp.features[KEYBOARD_LAYOUT_2] then return "unknown" end
-  local country = feature(dev, KEYBOARD_LAYOUT_2, 0x00):byte(1)
-  return ({ [1] = "u_s", [13] = "c_h", [14] = "i_t" })[country] or "unknown"
+  local country = feature(dev, KEYBOARD_LAYOUT_2, 0x00):byte(1) or 0
+  local layout = KEYBOARD_COUNTRIES[country]
+  if not layout then unknown_value(dev, "keyboard country", country) end
+  return layout or "unknown"
 end
 
 local function current_report_rate(dev, index, ext)
@@ -484,8 +508,9 @@ local function current_report_rate(dev, index, ext)
   return request(dev, devnum, index, ext and 0x20 or 0x10, connection):byte(1)
 end
 
-local function selected_report_rate(rates)
+local function selected_report_rate(dev, rates)
   for i, option in ipairs(rates.options) do if option.wire == rates.current then return i - 1 end end
+  unknown_value(dev, "report rate", rates.current or 0)
   return 0
 end
 
@@ -817,7 +842,7 @@ local function describe_device(dev)
   local rates = report_rates(dev)
   if rates and #rates.options > 0 then
     dev.report_rates = rates
-    local selected = selected_report_rate(rates)
+    local selected = selected_report_rate(dev, rates)
     declare("choices", { key = "report_rate", label = "Report rate", options = rates.options,
       default = selected, category = "Performance" }, selected)
   end
@@ -1233,7 +1258,7 @@ callbacks = {
   end,
   read_status = function(dev)
     if not dev.report_rates then return {} end
-    return { choices = { report_rate = selected_report_rate(dev.report_rates) } }
+    return { choices = { report_rate = selected_report_rate(dev, dev.report_rates) } }
   end,
   key_remap_host_mode = function(dev)
     return not dev.onboard or dev.onboard.mode == 2

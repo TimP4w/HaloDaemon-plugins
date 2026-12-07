@@ -6,6 +6,7 @@ local bytes, packet = api.bytes, api.packet
 local request, feature = api.request, api.feature
 local send_feature_packets, retry, pm = api.send_feature_packets, api.retry, api.pm
 local SW_ID = api.sw_id
+local unknown_value = api.unknown_value
 local RGB_EFFECTS = api.rgb_effects
 local COLOR_LED_EFFECTS = api.color_led_effects
 local PER_KEY_LIGHTING_V2 = api.per_key_lighting_v2
@@ -214,8 +215,10 @@ local function color_led_zones(dev, index, count, zone_names)
       if id == 0x0001 then static = slot end
       if effect_slots[actual][id] == nil then effect_slots[actual][id] = slot end
     end
+    local name = (zone_names and zone_names[actual]) or COLOR_ZONE_NAMES[location]
+    if not name then unknown_value(dev, "LED zone location", location) end
     channels[#channels + 1] = { id = "zone_" .. actual,
-      name = (zone_names and zone_names[actual]) or COLOR_ZONE_NAMES[location] or "Unknown",
+      name = name or "Unknown",
       topology = "linear", led_count = 1 }
     slots[#slots + 1] = static
   end

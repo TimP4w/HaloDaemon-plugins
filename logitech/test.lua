@@ -883,6 +883,23 @@ local function discovery_tests(h, report)
     end
   end
   h:assert_eq(selected, 0, "the re-read report rate reaches the host")
+
+  local logged = {}
+  local original_log = log
+  log = function(message) logged[#logged + 1] = message end
+  local function battery_dev(statuses)
+    local replies = {}
+    for _, status in ipairs(statuses) do
+      replies[#replies + 1] = wire_frame(0x11, 0xff, 0x01, 0x1a, { 50, 0, status })
+    end
+    return { match = {}, hidpp = { devnum = 0xff, features = { [0x1004] = 1 } }, transport = fake_transport(replies) }
+  end
+  local noisy = battery_dev({ 9, 9, 10 })
+  for _ = 1, 3 do callbacks.get_batteries(noisy) end
+  h:assert_eq(#logged, 2, "an unknown battery status is logged once per value")
+  callbacks.get_batteries(battery_dev({ 9 }))
+  h:assert_eq(#logged, 3, "each device logs its own unknown values")
+  log = original_log
 end
 
 return function(h)

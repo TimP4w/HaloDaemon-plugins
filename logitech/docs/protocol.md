@@ -129,6 +129,8 @@ Reports that no request claims reach `event_source`, which routes them before `e
 
 A report on one of these features from another software ID is a reply to another application, which may have changed the setting, so any function triggers the same re-read. The re-read report rate reaches the host through `read_status`, which returns the selected `report_rate` choice.
 
+**Unknown values.** A wire value the plugin cannot decode (a battery status or flag, a coarse battery level, a keyboard country, a paired device kind, an LED zone location, a report rate outside the advertised list) falls back to its neutral value and is logged once per device and value.
+
 See [HID++ 1.0](hidpp1.md) for the receiver notifications.
 
 ---

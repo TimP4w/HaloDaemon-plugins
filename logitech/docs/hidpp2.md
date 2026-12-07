@@ -97,7 +97,7 @@ Read-only V0 feature with **no getter**; the only payload is the device-initiate
 |----------|-----------|--------|-------|
 | getStatus (`0x10`) | `11 dd fi 11 ··` | none | reply `[level, coarse level, status, …]`: byte 0 = percent (zero uses the coarse level in byte 1); byte 2 status: `0` discharging, `1` charging, `2` charging nearly full, `3` full, `4` slow charging, `5`–`7` battery errors |
 
-Status `0` is published as discharging, `1`–`4` as charging (the daemon has no full state), `5` and above as unknown.
+Status `0` is published as discharging, `1`–`4` as charging (the daemon has no full state), `5` and above as unknown; a status above `7`, or a zero percent with a coarse level other than `1`/`2`/`4`/`8`, is logged once.
 
 ### ADC_MEASUREMENT (`0x1F20`) / BATTERY_VOLTAGE (`0x1001`) - cell voltage
 
@@ -384,7 +384,7 @@ The **older** LED effect-type system, used by devices that predate `0x8071` RGB_
 | getSwControl (`0x70`) | `11 dd fi 71 ··` | none | current SW-control state |
 | setSwControl (`0x80`) | `11 dd fi 81 01 ··` | `[0x01]` | claim host LED control before writing effects |
 
-**Zone locations** (`color_led_location_name`, per Solaar `LEDZoneLocations`): `0x0001` Primary, `0x0002` Logo, `0x0003` Left Side, `0x0004` Right Side, `0x0005` Combined, `0x0006`–`0x000B` Primary 1–6; anything else → "Unknown".
+**Zone locations** (`color_led_location_name`, per Solaar `LEDZoneLocations`): `0x0001` Primary, `0x0002` Logo, `0x0003` Left Side, `0x0004` Right Side, `0x0005` Combined, `0x0006`–`0x000B` Primary 1–6; anything else → "Unknown", logged once.
 
 **Effect table** (`LED_EFFECTS`): Disabled `0x00`, Static `0x01`, Pulse `0x02`, Cycle `0x03`, Wave `0x04`, Boot `0x08`, Demo `0x09`, Breathe `0x0A`, Ripple `0x0B`, Decomposition `0x0E`, Signature1 `0x0F`, Signature2 `0x10`. Each carries a `LedEffectLayout` mapping param names → `(offset, size)` within the 10-byte payload (ID byte stripped). Only the static path is currently encoded; the others are decode/lookup only.
 

@@ -69,7 +69,7 @@ Reading `0x0002` returns the paired count in reply **byte 1** (not byte 0). The 
 2. **WPID** is bytes `[3:5]` big-endian (Solaar `extract_wpid` preserves `pair[3:5]`). A WPID of `0x0000` or `0xFFFF` means the slot is empty → `None`.
 3. Read `REG_RECEIVER_INFO` with param `[INFO_EXTENDED_PAIRING + slot − 1]` → the **serial**: 4 bytes at `ext[1:5]`, formatted as 8 hex chars. All-zero or all-`0xFF` is the unset sentinel (`parse_extended_serial` → `None`).
 
-Byte 7 of the pairing record holds the kind in its low nibble: `1` keyboard, `2` mouse, `3` numpad (keyboard), `8` trackball and `9` touchpad (mouse), `0x0D` headset; any other kind is published as `other`.
+Byte 7 of the pairing record holds the kind in its low nibble: `1` keyboard, `2` mouse, `3` numpad (keyboard), `8` trackball and `9` touchpad (mouse), `0x0D` headset. `0` (unknown), `4` presenter, `7` remote, `0x0A` tablet, `0x0B` gamepad and `0x0C` joystick are published as `other`; any other value is published as `other` and logged once.
 
 ### Pairing - open lock / close lock / unpair
 
