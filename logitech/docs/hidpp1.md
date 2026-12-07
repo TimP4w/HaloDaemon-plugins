@@ -36,7 +36,7 @@ Sub-ID encodes direction and register bit 9 (`read` / `write`). For register `R`
 | Write, reg bit9=1 | `0x82` | `11 dd 82 <addr> p0 … p15` | long report; acknowledged like a short write |
 | Read,  reg bit9=1 | `0x83` | `10 dd 83 <addr> p0 p1 p2` | |
 
-Registers (`v1/mod.rs`):
+Registers:
 
 | Register | Const | Use |
 |----------|-------|-----|
@@ -58,12 +58,12 @@ All addressed to the receiver itself (`devnum = 0xFF`).
 
 ### Receiver families
 
-[`lib/receivers.lua`](../lib/receivers.lua) lists the receivers by USB product ID, each with its family name and the receiver protocol it speaks. The Bolt receiver (`C548`) speaks the Bolt protocol of [bolt.md](bolt.md); every other listed family uses the Unifying register protocol described here: Unifying (`C52B`, `C532`), Nano (`C518`, `C51A`, `C51B`, `C521`, `C525`, `C526`, `C52E`, `C52F`, `C531`, `C534`, `C535`, `C537`, and `C53E`, the Spotlight presenter's receiver) and LIGHTSPEED (`C539`, `C53A`, `C53D`, `C53F`, `C541`, `C545`, `C547`, `C54D`). The C534 Nano receiver pairs two devices, the others six. Each listed product ID has a receiver entry in `plugin.yaml` ahead of the vendor-wide entries. A receiver that is not listed answers the HID++ 2.0 ROOT probe of a vendor-wide entry with a HID++ 1.0 error and is declined (see [protocol.md](protocol.md)).
+[`lib/receivers.lua`](../lib/receivers.lua) lists the receivers by USB product ID, each family with its name, the receiver protocol it speaks and the pairing slots it offers (a family default with per-product exceptions, never above six); `plugin.yaml` has a receiver entry naming each of these product IDs, and the test suite opens every one of them as a pairing dongle. The Bolt family speaks the Bolt protocol of [bolt.md](bolt.md); every other family uses the Unifying register protocol described here. A receiver that is not listed answers the HID++ 2.0 ROOT probe of a vendor-wide entry with a HID++ 1.0 error and is declined (see [protocol.md](protocol.md)).
 
 ### Receiver initialization
 
 1. Read the notification flags; write them back with wireless and software-present added, unless both are already set. The receiver sends `0x41` announcements only while the wireless flag is on.
-2. Read `0x02B5` selector `0x03` for the pairing-slot count (not on Bolt, which always has six).
+2. Read `0x02B5` selector `0x03` for the pairing-slot count (not on Bolt); a receiver that withholds it keeps the slot count of `lib/receivers.lua`.
 3. Write `0x0002 [02 00 00]`. The receiver answers with one `0x41` per paired slot (§3), then acknowledges the write. Initialization collects the announcements itself, recording each slot's link state, until the acknowledgement (or its `0x8F` error) arrives or the line stays quiet for the normal request budget ([protocol.md](protocol.md)). Other reports read meanwhile are deferred to `event`; an announcement that arrives after the acknowledgement takes the normal `0x41` path.
 
 ### Device count
@@ -74,7 +74,7 @@ Reading `0x0002` returns the paired count in reply **byte 1** (not byte 0). The 
 
 1. Read `REG_RECEIVER_INFO` with param `[INFO_PAIRING + slot − 1]` → `10 FF 83 B5 (0x20+slot-1) 00 00`. Reply must be ≥ 8 bytes.
 2. **WPID** is bytes `[3:5]` big-endian (Solaar `extract_wpid` preserves `pair[3:5]`). A WPID of `0x0000` or `0xFFFF` means the slot is empty → `None`.
-3. Read `REG_RECEIVER_INFO` with param `[INFO_EXTENDED_PAIRING + slot − 1]` → the **serial**: 4 bytes at `ext[1:5]`, formatted as 8 hex chars. All-zero or all-`0xFF` is the unset sentinel (`parse_extended_serial` → `None`).
+3. Read `REG_RECEIVER_INFO` with param `[INFO_EXTENDED_PAIRING + slot − 1]` → the **serial**: 4 bytes at `ext[1:5]`, formatted as 8 hex chars. All-zero or all-`0xFF` is the unset sentinel.
 
 Byte 7 of the pairing record holds the kind in its low nibble: `1` keyboard, `2` mouse, `3` numpad (keyboard), `8` trackball and `9` touchpad (mouse), `0x0D` headset. `0` (unknown), `4` presenter, `7` remote, `0x0A` tablet, `0x0B` gamepad and `0x0C` joystick are published as `other`; any other value is published as `other` and logged once.
 

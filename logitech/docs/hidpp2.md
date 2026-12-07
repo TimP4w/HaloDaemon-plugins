@@ -50,7 +50,7 @@ A receiver child is pinged with ROOT getProtocolVersion before anything else. A 
 
 ### FEATURE_SET (`0x0001`) - full enumeration
 
-`enumerate_features` resolves FEATURE_SET via ROOT, reads its count, then calls `getFeatureId` for each index, building the whole `code → index` map at discovery. Each feature's flags and version are kept in `dev.hidpp.flags[code]` and `dev.hidpp.versions[code]`; `feature_version_at_least(dev, code, version)` gates a function that a later feature version added.
+`enumerate_features` resolves FEATURE_SET via ROOT, reads its count, then calls `getFeatureId` for each index, building the whole `code → index` map at discovery. Each feature's version is kept in `dev.hidpp.versions[code]`; `feature_version_at_least(dev, code, version)` gates a function that a later feature version added.
 
 Each entry is asked up to four times while unanswered; an error reply is final. The reply carries no echo of the index it answers, so a late reply to an earlier entry has the same header as the next request. Feature codes are unique in a table, so a reply naming a code already recorded at another index is such a late reply and is passed over.
 
@@ -61,9 +61,9 @@ A receiver answers for a sleeping slot with a zeroed record rather than an error
 | getCount (`0x00`) | `11 dd fi 01 ··` | none | reply byte 0 = feature count |
 | getFeatureId (`0x10`) | `11 dd fi 11 <index> ··` | table index | reply bytes 0–1 = feature code (BE), byte 2 = feature flags, byte 3 = feature version |
 
-### Feature codes (`v2/mod.rs`)
+### Feature codes
 
-ROOT `0x0000`, FEATURE_SET `0x0001`, DEVICE_INFORMATION `0x0003`, DEVICE_NAME `0x0005`, DEVICE_FRIENDLY_NAME `0x0007`, BATTERY_VOLTAGE `0x1001`, UNIFIED_BATTERY `0x1004`, WIRELESS_DEVICE_STATUS `0x1D4B`, ADC_MEASUREMENT `0x1F20`, HIRES_WHEEL `0x2121`, ADJUSTABLE_DPI `0x2201`, K375S_FN_INVERSION `0x40A3`, HOSTS_INFO `0x1815`, KEYBOARD_LAYOUT_2 `0x4540`, REPROG_CONTROLS_V4 `0x1b04`, BRIGHTNESS_CONTROL `0x8040`, REPORT_RATE `0x8060`, EXT_REPORT_RATE `0x8061`, RGB_EFFECTS `0x8071`, PER_KEY_LIGHTING_V2 `0x8081`, GKEY `0x8010`, ONBOARD_PROFILES `0x8100`, MOUSE_BUTTON_SPY `0x8110`, SIDETONE `0x8300`, EQUALIZER `0x8310`. PROFILE_MANAGEMENT `0x8101`, FULL_KEY_CUSTOMIZATION `0x1b05`, CONTROL_LIST `0x1b10`. Declared but unused: `0x2202`, `0x1bc0`.
+ROOT `0x0000`, FEATURE_SET `0x0001`, DEVICE_INFORMATION `0x0003`, DEVICE_NAME `0x0005`, DEVICE_FRIENDLY_NAME `0x0007`, BATTERY_VOLTAGE `0x1001`, UNIFIED_BATTERY `0x1004`, WIRELESS_DEVICE_STATUS `0x1D4B`, ADC_MEASUREMENT `0x1F20`, HIRES_WHEEL `0x2121`, ADJUSTABLE_DPI `0x2201`, FN_MULTI_HOST `0x40A3`, HOSTS_INFO `0x1815`, KEYBOARD_LAYOUT_2 `0x4540`, REPROG_CONTROLS_V4 `0x1b04`, BRIGHTNESS_CONTROL `0x8040`, REPORT_RATE `0x8060`, EXT_REPORT_RATE `0x8061`, RGB_EFFECTS `0x8071`, PER_KEY_LIGHTING_V2 `0x8081`, GKEY `0x8010`, ONBOARD_PROFILES `0x8100`, MOUSE_BUTTON_SPY `0x8110`, SIDETONE `0x8300`, EQUALIZER `0x8310`. PROFILE_MANAGEMENT `0x8101`, FULL_KEY_CUSTOMIZATION `0x1b05`, CONTROL_LIST `0x1b10`.
 
 ### DEVICE_INFORMATION (`0x0003`)
 
@@ -71,13 +71,13 @@ ROOT `0x0000`, FEATURE_SET `0x0001`, DEVICE_INFORMATION `0x0003`, DEVICE_NAME `0
 |----------|-----------|--------|-------|
 | getDeviceInfo (`0x00`) | `11 dd fi 01 ··` | none | reply byte 0 entity count; 1–4 unit ID; 6 transports (bit 3 USB, 2 eQuad, 1 BTLE, 0 Bluetooth); 7–12 model IDs; 13 extended model ID (v2+); 14 capabilities, bit 0 = serial number available (v4+) |
 | getFwInfo (`0x10`) | `11 dd fi 11 <entity> ··` | entity | reply byte 0 type; 1–3 ASCII prefix; 4–5 version; 6–7 build; 8 bit 0 active (not read) |
-| getSerialNumber (`0x20`) | `11 dd fi 21 ··` | none | reply bytes 0–11 = serial, ASCII; read only on version 4 and later with capability bit 0 set |
+| getSerialNumber (`0x20`) | `11 dd fi 21 ··` | none | reply bytes 0–11 = serial, ASCII (not read) |
 
-The plugin keeps the unit ID (8 hex digits; all-zero and all-`FF` mean unset) in `dev.hidpp.unit_id` and the serial in `dev.hidpp.serial`.
+The plugin keeps the unit ID (8 hex digits; all-zero and all-`FF` mean unset) in `dev.hidpp.unit_id`; it keys the feature-table cache below and the remembered SmartShift values.
 
 **Feature-table cache.** Each walked table is kept under the device's unit ID for the life of the Lua VM. Receiver children share their receiver's VM, so a child that sleeps and wakes is initialized against the cache: after the wake ping, one ROOT lookup of `0x0003` and one getDeviceInfo; when the unit ID is known and `0x0003` sits at the same index, the stored table is used and FEATURE_SET is not walked. A different unit ID, or no `0x0003`, walks the table as usual. A device reached without a receiver gets a new VM each time it is opened, so its table is walked on every open.
 
-### WIRELESS_DEVICE_STATUS (`0x1D4B`) - `v2/mod.rs`
+### WIRELESS_DEVICE_STATUS (`0x1D4B`)
 
 Read-only V0 feature with **no getter**; the only payload is the device-initiated broadcast event (address `0x00`). `parse_wireless_status` decodes `data[0]` = status (`1` = reconnected), `data[1]` = request (`1` = host should reload config), `data[2]` = opaque reason. `handle_wireless_status_notif` gates on the feature index like `handle_fn_inversion_notif`; `reconcile_feature_notification` records the last event into device state (informational, surfaced in the Info tab); it does **not** trigger reinit.
 
@@ -97,7 +97,7 @@ Any other value is logged once and no type is returned, so the manifest type sta
 
 ---
 
-## 3. Battery - `v2/battery.rs`
+## 3. Battery
 
 `Hidpp20::battery_source` resolves the source in priority order (UNIFIED preferred), then `read_battery` decodes it.
 
@@ -148,7 +148,7 @@ Flags, as decoded by the kernel's `hid-logitech-hidpp`:
 
 ## 4. Settings - `v2/settings/`
 
-### REPORT_RATE (`0x8060`) - `settings/report_rate.rs`
+### REPORT_RATE (`0x8060`)
 
 | Function | Bytes sent | Params | Notes |
 |----------|-----------|--------|-------|
@@ -170,7 +170,7 @@ A function `0x00` report with software ID 0 announces a rate change on the devic
 
 **Host-mode dance.** A rate change is only honoured in host mode, so `ChoiceCapability::set_choice` brackets it: read mode → if onboard, `set_onboard_mode(host=true)` → `set_report_rate(wire_index, ext)` → `set_onboard_mode(host=false)` → re-enable SW RGB control (the firmware reclaims the LEDs on the onboard transition). Already-host devices skip the bracketing.
 
-### ADJUSTABLE_DPI (`0x2201`) - `settings/dpi.rs`
+### ADJUSTABLE_DPI (`0x2201`)
 
 | Function | Bytes sent | Params | Notes |
 |----------|-----------|--------|-------|
@@ -198,7 +198,7 @@ The pages join into one byte stream of BE-u16 words ending at `0x0000`; a word m
 
 The write has no "leave unchanged" value, so it reads the parameters first: Y is the new DPI when the sensor has a separate Y axis and `0` otherwise, and the lift-off distance is written back as read when the sensor has one and `0` otherwise. The parameters are read back after the write; a DPI the sensor did not take is written once more, and a sensor that still reports another DPI fails the write. A function `0x00` report with software ID 0 announces new parameters; the plugin re-reads them and publishes the X DPI.
 
-### ONBOARD_PROFILES (`0x8100`) - `settings/onboard.rs`
+### ONBOARD_PROFILES (`0x8100`)
 
 | Function | Bytes sent | Params | Notes |
 |----------|-----------|--------|-------|
@@ -253,7 +253,7 @@ G502 X Plus defaults in physical order: left, right, middle, back, DPI shift (th
 
 **Signature effect.** LED records 1–2 (active) and 3–4 (power saving) of the G502 X Plus profile hold the firmware's own signature animation, `0x0F`/`0x10` (other pairs: `0x18`/`0x19`, `0x1A`/`0x1B`). It is not in the RGB_EFFECTS table, so it is advertised from the profile as the native effect `signature` (named "Pulsar Point" on the G502 X Plus). Applying it writes all four records (active id in 1–2, inactive id in 3–4, brightness in p7) to the active writable profile when they differ, then releases LED software control (`setSWControl [01 00 00]`) so the firmware plays the profile lighting. Any later host effect reclaims control.
 
-### HIRES_WHEEL (`0x2121`) - `v2/mod.rs`
+### HIRES_WHEEL (`0x2121`)
 
 Scroll-wheel resolution/direction/diversion + ratchet switch. `read_hires_wheel` reads three functions and decodes them via `parse_hires_wheel` into a `HiresWheel` struct; writes go through `set_hires_wheel_mode`, a read-modify-write of the mode byte.
 
@@ -295,7 +295,7 @@ Broadcasts: on `0x40A3` any long report with software ID 0 (Fn+Esc on the keyboa
 
 **Easy-Switch.** A device with CHANGE_HOST gets the choice `easy_switch_host`, one option per host. With HOSTS_INFO each option names the computer paired to it: the name is read in 14-byte chunks by byte offset up to the reported name length, and cut at the first zero byte; a reply for another host or offset, or a refused read, leaves the option unnamed. A slot is empty only when its status is `0` and its name length is `0` (some devices report every slot with status `0`); an empty slot is labelled so and cannot be selected. Selecting a host beyond the count or an empty slot fails without a write; selecting the current host sends nothing. Otherwise setCurrentHost is sent without waiting for a reply, since the device leaves the link, and the new host is published as selected.
 
-### BRIGHTNESS_CONTROL (`0x8040`) - `v2/mod.rs`
+### BRIGHTNESS_CONTROL (`0x8040`)
 
 Keyboard backlight level + optional on/off. `parse_brightness_info` decodes getInfo into a `BrightnessInfo { min, max, has_on_off, steps }`.
 
@@ -487,7 +487,7 @@ Feature table: `0x0003`, `0x0005`, `0x8070` (4 zones), `0x8010` (G1), `0x8310` (
 
 `per` is milliseconds (1000–20000; Ripple 2–200), `bright` 1–100 (never 0), `sat` is the 0–100 UI value ×2.55, and `dir` is 1–8 (horizontal, vertical, center-out, inward, outward, reverse horizontal, reverse vertical, center-in). Effect tables: G502 X Plus `00 01 0A 03`; PRO X TKL `00 01 0A 15 16 17`.
 
-### PER_KEY_LIGHTING_V2 (`0x8081`) - `rgb/per_key.rs`
+### PER_KEY_LIGHTING_V2 (`0x8081`)
 
 | Function | Bytes sent | Params | Notes |
 |----------|-----------|--------|-------|
@@ -567,9 +567,9 @@ LED records use the RGB_EFFECTS parameter layouts; records 0/1 run while active,
 
 Every write fills the buffer, reads it back, commits, then reads the flash copy back; a mismatch aborts before the directory is touched. A directory entry holds a one-byte length, so a file over 255 bytes is refused before anything is written. Profiles are only edited when the fixed part of the tag list is exactly `01 02 12 13 03 0c 0d 0e 0f 07 30`; a device with another tag list keeps its profiles as slots that can be switched and restored but not changed. A save or configure keeps the keyboard silent for longer than the usual reply window, so every `0x8101` request waits up to four seconds instead of giving up after a few empty reads.
 
-### COLOR_LED_EFFECTS (`0x8070`) - `rgb/color_led.rs`
+### COLOR_LED_EFFECTS (`0x8070`)
 
-The **older** LED effect-type system, used by devices that predate `0x8071` RGB_EFFECTS (e.g. G502 Hero). Zones are addressed by index; each zone advertises an effect table. Codecs live in `rgb/color_led.rs`; the typed ops in `rgb/mod.rs`.
+The **older** LED effect-type system, used by devices that predate `0x8071` RGB_EFFECTS (e.g. G502 Hero). Zones are addressed by index; each zone advertises an effect table.
 
 | Function | Bytes sent | Params | Notes |
 |----------|-----------|--------|-------|
@@ -590,7 +590,7 @@ The **older** LED effect-type system, used by devices that predate `0x8071` RGB_
 
 ---
 
-## 6. Keys / remap - `v2/keys.rs`
+## 6. Keys / remap
 
 ### REPROG_CONTROLS_V4 (`0x1b04`)
 
@@ -658,7 +658,7 @@ Base actions go to the base layer's preset and shifted actions to the G-shift la
 
 ---
 
-## 7. Audio - `v2/audio.rs`
+## 7. Audio
 
 ### SIDETONE (`0x8300`) - gaming headsets
 
@@ -682,7 +682,7 @@ A graphic equalizer of **N signed-dB bands** read from the device, plus one edit
 | getBands (`0x20`) | `11 dd fi 21 00 ··` | read-prefix `0x00` | reply has **no** echoed prefix; `count` signed `i8` dB from byte 0 |
 | setBands (`0x30`) | `11 dd fi 31 02 <b0> <b1> … ··` | `0x02` then `count` signed `i8` | write-prefix `0x02` selects the custom band set |
 
-**getInfo fix-up:** `dbMin` and `dbMax` both 0 mean "use ∓`dbRange`": `[4, 12, 0, 0, 0]` → 4 bands spanning −12..+12 dB. When either is non-zero both are taken as given: `[4, 12, 0, 0, 6]` → 0..+6 dB. **Band encoding:** the wire byte *is* the signed dB (`-12 → 0xF4`, `+6 → 0x06`), clamped to `[dbMin, dbMax]`; no bias or scale. A round-trip property test lives in `v2/audio.rs`.
+**getInfo fix-up:** `dbMin` and `dbMax` both 0 mean "use ∓`dbRange`": `[4, 12, 0, 0, 0]` → 4 bands spanning −12..+12 dB. When either is non-zero both are taken as given: `[4, 12, 0, 0, 6]` → 0..+6 dB. **Band encoding:** the wire byte *is* the signed dB (`-12 → 0xF4`, `+6 → 0x06`), clamped to `[dbMin, dbMax]`; no bias or scale.
 
 **Headset discovery & transport.** LIGHTSPEED headsets (PRO X `0x0ABA`, PRO X 2 `0x0AF7`, G733 `0x0AB5`/`0x0AFE`, G535 `0x0AC4`, G935 `0x0A87`, G533 `0x0A66`) enumerate as a **single composite USB device**; headset and dongle share one PID, no separate receiver. HID++ rides **interface 3** (vendor usage page `0xFF43`), addressed at device index `0xFF`, and the interface declares **no short report**, so the plugin switches the device to long-only requests (see [protocol.md](protocol.md)). On Linux one hidraw node carries both report IDs as a single handle.
 

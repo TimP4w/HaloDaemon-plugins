@@ -39,7 +39,7 @@ Replies to `0x02B5` are matched by the sub-register byte, and a codename chunk a
 
 Each child record carries `extra = { wpid, kind }`, like a Unifying child.
 
-At initialization the plugin sets the notification flags and writes `0x0002 [02 00 00]` as for every receiver ([HID++ 1.0](hidpp1.md) §2); the receiver sends one `0x41` per paired device and acknowledges the write after the last one, and initialization collects them until that acknowledgement. The slot count is always six; the Unifying slot-count register is not read.
+At initialization the plugin sets the notification flags and writes `0x0002 [02 00 00]` as for every receiver ([HID++ 1.0](hidpp1.md) §2); the receiver sends one `0x41` per paired device and acknowledges the write after the last one, and initialization collects them until that acknowledgement. The slot count comes from [`lib/receivers.lua`](../lib/receivers.lua); the Unifying slot-count register is not read.
 
 `unpair(dev, slot)` writes `0x02C1 [03, slot]` and waits for the acknowledgement; the child leaves the slot list only then.
 

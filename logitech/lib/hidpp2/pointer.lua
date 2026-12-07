@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: GPL-2.0-or-later
 
 return function(api)
-local bytes, feature, unknown_value, confirm = api.bytes, api.feature, api.unknown_value, api.confirm
+local bytes, feature, unknown_value, known, confirm = api.bytes, api.feature, api.unknown_value, api.known, api.confirm
 local unreachable = api.unreachable
 
 local VERTICAL_SCROLLING = 0x2100
@@ -125,8 +125,7 @@ local scrolling = {
   probe = function(dev, declare)
     if not has(dev, VERTICAL_SCROLLING) then return end
     local reply = feature(dev, VERTICAL_SCROLLING, 0x00)
-    local roller = reply:byte(1) or 0
-    if not ROLLER_TYPES[roller] then unknown_value(dev, "roller type", roller) end
+    known(dev, "roller type", ROLLER_TYPES, reply:byte(1) or 0)
     read_only_range(declare, "wheel_ratchets", "Wheel Ratchets per Turn", 255, reply:byte(2) or 0, "Scroll Wheel")
     read_only_range(declare, "wheel_lines", "Lines per Notch", 255, reply:byte(3) or 0, "Scroll Wheel")
   end,

@@ -38,7 +38,7 @@ Byte 3: Address byte   1.0: register address low byte
 Byte 4..N: params, zero-padded to frame length (a longer payload is an error)
 ```
 
-**Device-number byte.** `0xFF` addresses the receiver itself for HID++ 1.0 register access. Relayed/wireless devices use `1..=6`; a directly wired device is also addressed at `0xFF` (it is its own transport root, not slot 1).
+**Device-number byte.** `0xFF` addresses the receiver itself for HID++ 1.0 register access. Relayed/wireless devices use `1..=6`; a directly wired device is also addressed at `0xFF` (it is its own transport root, not slot 1). A device reached without a receiver over Bluetooth answers a request sent to `0xFF` with device number `0x00`, so on such a node replies and broadcasts at `0xFF` or `0x00` are its own; requests still go to `0xFF`.
 
 The meaning of bytes 2-3 differs per generation: see [HID++ 1.0](hidpp1.md) (sub-ID encodes direction plus register bit 9) and [HID++ 2.0](hidpp2.md) (feature index plus function|software-id).
 
@@ -60,11 +60,14 @@ The LIGHTSPEED headsets and speakers, and devices paired directly over Bluetooth
 
 ### Which nodes the plugin drives
 
-`plugin.yaml` lists receivers and a few products by product ID, then four vendor-wide entries for every other Logitech node exposing a HID++ collection: `0xFF00`/`1` (USB, wired and Bluetooth classic), `0xFF43`/`0x0202` (Bluetooth Low Energy, headsets, speakers), `0xFF43`/`0x0602` and `0xFF43`/`0x1A02` (wired gaming keyboards, the MX Creative Keypad). The daemon tries entries in order and the first match wins, so a receiver or listed product never lands on a vendor-wide entry. The vendor-wide entries match one collection per interface: the long-report companion `0xFF00`/`2` and the receiver's DJ collection `0xFF00`/`4` match none of them.
+`plugin.yaml` lists receivers and a few products by product ID, then four vendor-wide entries for every other Logitech node exposing a HID++ collection: `0xFF00`/`1` (USB, wired and Bluetooth classic), `0xFF43`/`0x0202` (Bluetooth Low Energy, headsets, speakers), `0xFF43`/`0x0602` and `0xFF43`/`0x1A02` (wired gaming keyboards, the MX Creative Keypad). The daemon gives a node to an entry naming its product ID before any vendor-wide entry, in this plugin or another one, so a receiver or listed product never lands on a vendor-wide entry and a plugin for one product gets its node ahead of this one. The vendor-wide entries match one collection per interface: the long-report companion `0xFF00`/`2` and the receiver's DJ collection `0xFF00`/`4` match none of them.
 
-A product found through a vendor-wide entry is identified by the device itself (see [HID++ 2.0](hidpp2.md), device identity). A node that is not a HID++ 2.0 device is declined for good with `{ ok = false, retry = false }` and logged only at trace level; the daemon then leaves that node alone until it is unplugged or the plugin reloads. That happens when a node reached without a receiver:
+Every entry declares `event_report_ids: [0x10, 0x11]`, so on a node that also carries user input (a Bluetooth keyboard or mouse whose single node carries typing, pointer and HID++ reports) only HID++ reports reach the plugin. Independently, `dispatch` and `event_source` treat a report as HID++ only when its first byte is `0x10` with at least 7 bytes or `0x11` with at least 20; any other report is never taken as a reply and never routed to a receiver child.
 
-- leaves every ROOT request unanswered, including a node whose replies come back for another device number (on Linux, `hid-logitech-dj` gives each receiver child its own hidraw node and rewrites the device number to the child's slot, so the child is driven only through its receiver);
+A product found through a vendor-wide entry is identified by the device itself (see [HID++ 2.0](hidpp2.md), device identity). A node that is not a HID++ 2.0 device is declined and logged only at trace level. When a vendor-wide entry matched it (`dev.match.vendor_wide`), it is declined for good with `{ ok = false, retry = false }`: the daemon leaves that node to the next matching plugin, or alone until it is unplugged or the plugin reloads. When an entry naming the product ID matched it, it is declined with a plain `{ ok = false }` and probed again on the next scan. A receiver product ID matched through a vendor-wide entry is declined without being probed: receivers are driven only through their own device entries. Otherwise that happens when a node reached without a receiver:
+
+- answers a probe request from device number `1..=6` (on Linux, `hid-logitech-dj` gives each receiver child its own hidraw node and rewrites the device number to the child's slot, so the child is driven only through its receiver); the first such reply, or error reply, to the plugin's own request ends the probe;
+- leaves every ROOT request unanswered;
 - answers ROOT with a HID++ 1.0 error (a receiver this plugin does not drive);
 - refuses both report widths;
 - answers HID++ 2.0 but has no feature the plugin supports.
@@ -79,11 +82,11 @@ A request waits under two bounds at once:
 
 | Budget | Elapsed time | Empty read windows | Used for |
 | --- | --- | --- | --- |
-| normal | 1 s | 4 in a row | requests to a receiver and its children |
-| direct | 5 s | 20 in a row | requests to a device reached without a receiver, which may sit behind a Bluetooth link that drops reports |
+| normal | 1 s | 4 in a row | requests to a receiver and its children, and to a node reached without a receiver until it has answered a HID++ request |
+| direct | 5 s | 20 in a row | requests to a device reached without a receiver once it has answered, which may sit behind a Bluetooth link that drops reports |
 | patient | 4 s (5 s direct) | 100 in a row | PROFILE_MANAGEMENT (`0x8101`) calls, which wait out flash writes and profile reloads |
 
-The read window is the transport's `timeout_ms` (250 ms), so the window count bounds a request even when reports keep the clock from running out. `initialize` of a device reached without a receiver also stops after 25 s in total, under the daemon's 30 s device-call limit; a probe cut off that way is rejected with `{ ok = false }` and retried on the next scan. The daemon cannot tell a Bluetooth node from a USB one, so the direct budget covers both.
+The read window is the transport's `timeout_ms` (250 ms), so the window count bounds a request even when reports keep the clock from running out. `initialize` of a device reached without a receiver also stops after 25 s in total, under the daemon's 30 s device-call limit; a probe cut off that way is rejected with `{ ok = false }` and retried on the next scan. The daemon cannot tell a Bluetooth node from a USB one, so the direct budget covers both. A node that never answers costs three attempts of the normal budget, so the daemon's serial registration of HID nodes is not held up by the many Logitech nodes that are not HID++ 2.0 devices.
 
 Neither bound works alone on a receiver: it relays every paired device's notifications onto the same handle, so an active sibling keeps the line busy while a waking device outlasts a short run of empty windows. A request that exhausts its budget fails as unanswered; `retry` makes up to three attempts at an unanswered or asleep request, and a late reply to an earlier attempt satisfies the repeat because it carries the same header. The feature walk repeats each FEATURE_SET entry on its own (up to four attempts, only while unanswered; an error reply is final), so one lost report costs one repeated request instead of a new walk.
 
@@ -100,10 +103,8 @@ Neither bound works alone on a receiver: it relays every paired device's notific
 | Software ID | `0x0A` | Low nibble of a HID++ 2.0 address byte |
 | HID++ 1.0 error sub-ID | `0x8F` | Error raised by the receiver itself |
 | HID++ 2.0 error sub-ID | `0xFF` | Error raised by the device's feature |
-| Request budget | 1 s / 4 empty windows | Receiver and receiver-child requests |
-| Direct budget | 5 s / 20 empty windows | Requests to a device reached without a receiver |
-| Probe budget | 25 s | `initialize` of a device reached without a receiver |
-| Patient budget | 4 s / 100 empty windows | PROFILE_MANAGEMENT requests |
+
+The request budgets are in the table of §2.
 
 ### CRC-16/CCITT-FALSE
 
@@ -123,7 +124,7 @@ Used by [HID++ 2.0](hidpp2.md) ONBOARD_PROFILES sector writes (`crc16` in [`lib/
 
 ## 4. Responses
 
-- **Reply matching**: `dispatch` accepts a report whose device number, sub-ID and address byte match the request. Any other report is deferred to the event path.
+- **Reply matching**: `dispatch` accepts a HID++ report whose device number, sub-ID and address byte match the request (on a node reached without a receiver, device number `0x00` counts as `0xFF`). Any other report is deferred to the event path.
 - **Error replies**: `[report ID, devnum, 0x8F/0xFF, sub-ID or feature index, address byte, error code, ...]`. `0x8F` is a HID++ 1.0 error from the receiver: it answers for a relayed request when the paired device is off or unknown, and for its own registers. `0xFF` is a HID++ 2.0 error from the device's feature. The two share one code space with different meanings (`0x08` is "unknown device" from the receiver, "busy" from a device), so the error message names its source. An error reply fails the request only when its sub-ID and address bytes match it; others are deferred.
 - **HID++ 1.0 devices**: a receiver child that answers the ROOT ping with a `0x8F` error, sub-ID echo `0x00` and code `0x01` speaks only HID++ 1.0 and is driven through registers ([HID++ 1.0](hidpp1.md), §4).
 - **Sleeping devices**: a receiver can answer for a sleeping slot with a zeroed record instead of an error, and can serve ROOT from its pairing cache. Before trusting a receiver child, the plugin pings it with ROOT getProtocolVersion carrying the echo byte `0x5A`; only the live device returns a non-zero protocol version with the echo. A zero FEATURE_SET index, or a feature walk that finds no feature, also means the device is asleep. A sleeping device fails `initialize` with `{ ok = false }`.
@@ -134,6 +135,7 @@ Used by [HID++ 2.0](hidpp2.md) ONBOARD_PROFILES sector writes (`crc16` in [`lib/
 
 Reports that no request claims reach `event_source`, which routes them before `event` runs:
 
+- **A report that is not HID++** (first byte other than `0x10`/`0x11`, or shorter than that report's size) is discarded.
 - **`0x41` and `0x4A`** (receiver connection and pairing-lock notifications) go to the receiver root, whatever their device number. Their byte 3 is data, not a software ID.
 - **`0x4D`, `0x4F`, `0x53` and `0x54` from device number `0xFF`** (the [Bolt](bolt.md) passkey, discovery and pairing notifications) go to the receiver root before the software-ID check: their byte 3 is data too.
 - **Software ID `0x0A`** in byte 3 marks a late reply to one of the plugin's own requests; it is dropped. HID++ 1.0 register replies and both error classes (sub-ID `0x80` and above) are dropped too.

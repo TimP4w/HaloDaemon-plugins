@@ -6,7 +6,7 @@ local bytes, packet = api.bytes, api.packet
 local request, feature = api.request, api.feature
 local send_feature_packets, retry, pm = api.send_feature_packets, api.retry, api.pm
 local SW_ID = api.sw_id
-local unknown_value = api.unknown_value
+local known, sender = api.known, api.sender
 local RGB_EFFECTS = api.rgb_effects
 local COLOR_LED_EFFECTS = api.color_led_effects
 local PER_KEY_LIGHTING_V2 = api.per_key_lighting_v2
@@ -201,9 +201,8 @@ local COLOR_ZONE_NAMES = {
 }
 
 local function zone_name(dev, location)
-  local name = COLOR_ZONE_NAMES[location]
-  if not name and location ~= 0 then unknown_value(dev, "LED zone location", location) end
-  return name
+  if location == 0 then return nil end
+  return known(dev, "LED zone location", COLOR_ZONE_NAMES, location)
 end
 
 -- Returns channels, the static slot per zone (1-based) and, per zone id, a
@@ -222,10 +221,8 @@ local function color_led_zones(dev, index, count, zone_names)
       if id == 0x0001 then static = slot end
       if effect_slots[actual][id] == nil then effect_slots[actual][id] = slot end
     end
-    local name = (zone_names and zone_names[actual]) or COLOR_ZONE_NAMES[location]
-    if not name then unknown_value(dev, "LED zone location", location) end
     channels[#channels + 1] = { id = "zone_" .. actual,
-      name = name or "Unknown",
+      name = zone_names and zone_names[actual] or known(dev, "LED zone location", COLOR_ZONE_NAMES, location, "Unknown"),
       topology = "linear", led_count = 1 }
     slots[#slots + 1] = static
   end
@@ -457,7 +454,7 @@ end
 
 local function user_activity_report(dev, report)
   if not dev.lighting or not dev.lighting.claimed_at then return nil end
-  if report:byte(2) ~= dev.hidpp.devnum or report:byte(3) ~= dev.hidpp.features[RGB_EFFECTS]
+  if sender(dev, report) ~= dev.hidpp.devnum or report:byte(3) ~= dev.hidpp.features[RGB_EFFECTS]
       or report:byte(4) ~= 0x10 then
     return nil
   end

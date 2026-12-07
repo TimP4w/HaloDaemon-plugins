@@ -5,7 +5,7 @@
 
 return function(api)
 local bytes, request, feature = api.bytes, api.request, api.feature
-local DIRECT = api.direct
+local DIRECT, sender, spy_button = api.direct, api.sender, api.spy_button
 local REPROG_CONTROLS_V4 = api.reprog_controls_v4
 local GKEY, MOUSE_BUTTON_SPY = api.gkey, api.mouse_button_spy
 local FKC, CONTROL_LIST = api.full_key_customization, api.control_list
@@ -45,9 +45,9 @@ local function remap_buttons(dev)
     local count = 0
     if not labels then count = math.min(request(dev, devnum, features[MOUSE_BUTTON_SPY], 0x00):byte(1) or 0, 16) end
     for cid = 1, 16 do
-      local slot = (cid - 1) ~ 8
+      local button = spy_button(cid)
       local label = labels and labels[cid]
-      if not labels and slot < count then label = SPY_SLOT_NAMES[slot] or ("Button " .. (slot + 1)) end
+      if not labels and button <= count then label = SPY_SLOT_NAMES[button - 1] or ("Button " .. button) end
       if label then buttons[#buttons + 1] = { cid = cid, label = label, divertable = true, group = 0 } end
     end
   elseif features[FKC] and features[CONTROL_LIST] then
@@ -74,10 +74,6 @@ local function remap_buttons(dev)
   end
   return buttons
 end
-
--- MOUSE_BUTTON_SPY event bits are big-endian: physical button n is bit n-1 of
--- the u16, while cids here number the bytes little-endian (bit 8 = cid 9).
-local function spy_button(cid) return ((cid - 1) ~ 8) + 1 end
 
 -- A button's native output is suppressed while its action on the current
 -- layer is non-native: base mappings always, shifted mappings only while the
@@ -227,7 +223,7 @@ local function button_events(dev, packet_in)
   local remap = dev.remap
   if not remap or not remap.backend or #packet_in < 4 then return nil end
   local devnum = dev.hidpp and dev.hidpp.devnum or dev.match.index or DIRECT
-  if packet_in:byte(2) ~= devnum then return nil end
+  if sender(dev, packet_in) ~= devnum then return nil end
   local sub, address = packet_in:byte(3), packet_in:byte(4)
   local current = {}
   if remap.backend == "fkc" then

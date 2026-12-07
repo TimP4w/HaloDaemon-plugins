@@ -6,7 +6,6 @@ return function(api)
   local DIRECT = 0xff
   local bytes = api.bytes
   local FLAGS, CONNECTIONS, DISCOVERY, PAIRING, INFO = 0x0000, 0x0002, 0x00c0, 0x02c1, 0xb5
-  local SLOTS = 6
   local SESSION_MS = 90000
   local MAX_DISCOVERY_SECS = 60
   local FIRST_NAME_BYTES, SECOND_NAME_BYTES = 13, 14
@@ -36,7 +35,7 @@ return function(api)
   local function children(dev, branded, device_type)
     dev.slot_online = dev.slot_online or {}
     local out, by_unit = {}, {}
-    for slot = 1, SLOTS do
+    for slot = 1, dev.receiver.max_slots do
       local ok, record = pcall(info, dev, 0x50 + slot)
       if ok then
         local flags = record:byte(2) or 0

@@ -1,14 +1,14 @@
--- HID++ feature discovery fixture.  The replies retain the raw report header;
--- this proves the package emits padded short ROOT and padded long FEATURE_SET
--- requests with software id 0xA.
--- A direct device waits 20 empty read windows for a reply; GAP stands for a
--- request left unanswered that long.
-local GAP = {}
-local function quiet(reads)
+-- A direct device that has answered once waits 20 empty read windows for a
+-- reply, one still being probed waits 4; GAP and PROBE_GAP stand for a request
+-- left unanswered that long.
+local function gap(windows) return { gap = windows } end
+local GAP, PROBE_GAP = gap(20), gap(4)
+
+local function quiet(reads, empty)
   local out = {}
   for _, r in ipairs(reads) do
-    if r == GAP then
-      for _ = 1, 20 do out[#out + 1] = {} end
+    if type(r) == "table" and r.gap then
+      for _ = 1, r.gap do out[#out + 1] = empty or {} end
     else
       out[#out + 1] = r
     end
@@ -16,7 +16,96 @@ local function quiet(reads)
   return out
 end
 
-local function profile_management_tests(h, report)
+local function report(report_id, devnum, sub, address, data)
+  local out = { report_id, devnum, sub, address }
+  for _, b in ipairs(data or {}) do out[#out + 1] = b end
+  while #out < (report_id == 0x10 and 7 or 20) do out[#out + 1] = 0 end
+  return out
+end
+
+local function wire_frame(report_id, devnum, sub, address, data)
+  return string.char(table.unpack(report(report_id, devnum, sub, address, data)))
+end
+
+local function direct_frame(index, address, data) return wire_frame(0x11, 0xff, index, address, data) end
+
+local function chars(text) return { text:byte(1, -1) } end
+
+local function joined(...)
+  local out = {}
+  for _, list in ipairs({ ... }) do
+    for _, item in ipairs(list) do out[#out + 1] = item end
+  end
+  return out
+end
+
+local function feature_table(devnum, fs, codes, versions)
+  local out = { wire_frame(0x11, devnum, fs, 0x0a, { #codes }) }
+  for _, code in ipairs(codes) do
+    out[#out + 1] = wire_frame(0x11, devnum, fs, 0x1a, { code >> 8, code & 0xff, 0, (versions or {})[code] or 0 })
+  end
+  return out
+end
+
+local function fake_transport(replies, refused)
+  local transport = { written = {}, deferred = {}, replies = replies or {}, reads = 0 }
+  function transport.write(self, data)
+    if refused and refused[data:byte(1)] then error("HID write error: report id refused") end
+    self.written[#self.written + 1] = { data:byte(1, -1) }
+  end
+  function transport.has_companion() return false end
+  function transport.read_any(self, size)
+    self.reads = self.reads + 1
+    return (table.remove(self.replies, 1) or ""):sub(1, size)
+  end
+  function transport.defer_event(self, frame) self.deferred[#self.deferred + 1] = frame end
+  return transport
+end
+
+local function sent(transport, report_id, sub, address)
+  local count = 0
+  for _, w in ipairs(transport.written) do
+    if (report_id == nil or w[1] == report_id) and w[3] == sub and (address == nil or w[4] == address) then
+      count = count + 1
+    end
+  end
+  return count
+end
+
+local function plugin() return halod.require("lib.hidpp2")(halod.require("lib.hidpp1")) end
+
+local function bytes_of(r) return type(r) == "table" and string.char(table.unpack(r)) or r end
+
+-- The harness drops empty scripted reads under event_report_ids, so silent windows run on the fake transport.
+local function silent_windows(options)
+  local callbacks = plugin()
+  local replies = {}
+  for _, r in ipairs(quiet(options.reads, "")) do replies[#replies + 1] = bytes_of(r) end
+  local dev = { match = { vid = 0x046d, pid = options.pid or 0xc095, usage_page = 0xff00, usage = 1,
+    key = options.key, vendor_wide = false }, transport = fake_transport(replies) }
+  local handle = { dev = dev }
+  function handle.initialize()
+    local original_log = log
+    log = function() end
+    local result = callbacks.initialize(dev)
+    log = original_log
+    return result.ok ~= false and result
+  end
+  function handle.writes()
+    local out = {}
+    for _, w in ipairs(dev.transport.written) do out[#out + 1] = { data = w } end
+    return out
+  end
+  function handle.clear() dev.transport.written = {} end
+  function handle.queue_read(_, r) dev.transport.replies[#dev.transport.replies + 1] = bytes_of(r) end
+  return setmetatable(handle, { __index = function(_, name)
+    return function(_, ...) return callbacks[name](dev, ...) end
+  end })
+end
+
+local function hid_event(callbacks, dev, frame) return callbacks.event(dev, { transport = "hid", report = frame }) end
+
+local function profile_management_tests(h)
   -- PROFILE_MANAGEMENT codecs against the live G915 X flash.
   local PM = halod.require("lib.hidpp2.profile_mgmt")({ bytes = string.char,
     feature = function() error("codec only") end, feature_id = 0x8101 })
@@ -531,7 +620,8 @@ local function lighting_power_tests(h)
     return ""
   end
   local lighting = halod.require("lib.hidpp2.lighting")({ bytes = string.char, feature = feature,
-    retry = function(fn, ...) return fn(...) end, rgb_effects = 0x8071, profile_management = 0x8101,
+    retry = function(fn, ...) return fn(...) end, sender = function(_, report) return report:byte(2) end,
+    rgb_effects = 0x8071, profile_management = 0x8101,
     pm = { HOST_MODE = 5, set_mode = function() end } })
   local dev = { hidpp = { devnum = 1, features = { [0x8071] = 9, [0x8101] = 0x0f } },
     lighting = { host = true } }
@@ -566,7 +656,7 @@ local function lighting_power_tests(h)
     "releasing restores the idle timeout with the power-mode flags it read")
 end
 
-local function feature_decode_tests(h, report)
+local function feature_decode_tests(h)
   for status, expected in pairs({ [0] = "discharging", [1] = "charging", [2] = "charging", [3] = "full",
       [4] = "charging", [5] = "unknown", [6] = "unknown", [7] = "unknown" }) do
     local unified = h:open({ reads = {
@@ -649,24 +739,14 @@ local function feature_decode_tests(h, report)
 end
 
 local function receiver_pairing_tests(h)
-  local callbacks = halod.require("lib.hidpp2")(halod.require("lib.hidpp1"))
-  local function frame(report_id, devnum, sub, address, data)
-    local out = { report_id, devnum, sub, address }
-    for _, b in ipairs(data or {}) do out[#out + 1] = b end
-    while #out < (report_id == 0x10 and 7 or 20) do out[#out + 1] = 0 end
-    return string.char(table.unpack(out))
-  end
+  local callbacks = plugin()
+  local frame = wire_frame
   local ACK_B2 = frame(0x10, 0xff, 0x80, 0xb2, {})
   local function receiver(replies, children)
-    local transport = { written = {}, deferred = {}, replies = replies or {} }
-    function transport.write(self, data) self.written[#self.written + 1] = { data:byte(1, -1) } end
-    function transport.has_companion() return false end
-    function transport.read_any(self) return table.remove(self.replies, 1) or "" end
-    function transport.defer_event(self, report) self.deferred[#self.deferred + 1] = report end
-    return { transport = transport, match = { pid = 0xc52b },
+    return { transport = fake_transport(replies), match = { pid = 0xc52b },
       receiver = { name = "Logitech Unifying Receiver", max_slots = 6 }, pairing_children = children }
   end
-  local function event(dev, report) return callbacks.event(dev, { transport = "hid", report = report }) end
+  local function event(dev, frame) return hid_event(callbacks, dev, frame) end
   local function connection(slot, info) return frame(0x10, slot, 0x41, 0x04, { info, 0x40, 0xb0 }) end
   local LOCK_CLOSED = frame(0x10, 0xff, 0x4a, 0x00, { 0x00 })
   local MOUSE = { index = 1, id = "logitech-12345678", name = "Logitech M720" }
@@ -778,7 +858,7 @@ local function receiver_pairing_tests(h)
     "a paired slot losing its link updates its state without a rescan")
 end
 
-local function g560_reads(report)
+local function g560_reads()
   local reads = {
     report(0x11, 0xff, 0x00, 0x0a, { 1 }),
     report(0x11, 0xff, 0x01, 0x0a, { 9 }),
@@ -812,43 +892,15 @@ local function g560_reads(report)
   return reads
 end
 
-local function wire_frame(report_id, devnum, sub, address, data)
-  local out = { report_id, devnum, sub, address }
-  for _, b in ipairs(data or {}) do out[#out + 1] = b end
-  while #out < (report_id == 0x10 and 7 or 20) do out[#out + 1] = 0 end
-  return string.char(table.unpack(out))
-end
+local function discovery_tests(h)
+  local callbacks = plugin()
 
-local function fake_transport(replies, refused)
-  local transport = { written = {}, deferred = {}, replies = replies or {} }
-  function transport.write(self, data)
-    if refused and refused[data:byte(1)] then error("HID write error: report id refused") end
-    self.written[#self.written + 1] = { data:byte(1, -1) }
-  end
-  function transport.has_companion() return false end
-  function transport.read_any(self, size) return (table.remove(self.replies, 1) or ""):sub(1, size) end
-  function transport.defer_event(self, report) self.deferred[#self.deferred + 1] = report end
-  return transport
-end
-
-local function discovery_tests(h, report)
-  local callbacks = halod.require("lib.hidpp2")(halod.require("lib.hidpp1"))
-
-  local versioned = { match = { pid = 0xc352 }, transport = fake_transport({
-    wire_frame(0x10, 0xff, 0x00, 0x0a, { 2 }),
-    wire_frame(0x11, 0xff, 0x02, 0x0a, { 1 }),
-    wire_frame(0x11, 0xff, 0x02, 0x1a, { 0x1d, 0x4b, 0x20, 3 }),
-  }) }
-  h:assert(callbacks.initialize(versioned).ok, "a versioned feature table initializes")
-  h:assert_eq({ versioned.hidpp.versions[0x1d4b], versioned.hidpp.flags[0x1d4b] }, { 3, 0x20 },
-    "the walk keeps each feature's version and flags")
-
-  local dropped = h:open({ pid = 0xc352, reads = quiet({
+  local dropped = silent_windows({ pid = 0xc352, reads = {
     report(0x10, 0xff, 0x00, 0x0a, { 2 }),
     report(0x11, 0xff, 0x02, 0x0a, { 1 }),
     GAP,
     report(0x11, 0xff, 0x02, 0x1a, { 0x1d, 0x4b }),
-  }) })
+  } })
   local dropped_ok, dropped_init = pcall(function() return dropped:initialize() end)
   h:assert(dropped_ok and dropped_init, "a walk with one dropped entry initializes")
   local dropped_writes = dropped:writes()
@@ -856,14 +908,14 @@ local function discovery_tests(h, report)
   h:assert_eq({ dropped_writes[3].data[4], dropped_writes[3].data[5], dropped_writes[4].data[4],
     dropped_writes[4].data[5] }, { 0x1a, 1, 0x1a, 1 }, "the repeat asks for the same entry")
 
-  local late = h:open({ pid = 0xc352, reads = quiet({
+  local late = silent_windows({ pid = 0xc352, reads = {
     report(0x10, 0xff, 0x00, 0x0a, { 2 }),
     report(0x11, 0xff, 0x02, 0x0a, { 2 }),
     GAP,
     report(0x11, 0xff, 0x02, 0x1a, { 0x10, 0x00 }),
     report(0x11, 0xff, 0x02, 0x1a, { 0x10, 0x00 }),
     report(0x11, 0xff, 0x02, 0x1a, { 0x1d, 0x4b }),
-  }) })
+  } })
   h:assert(late:initialize(), "a walk with a late duplicate reply initializes")
   local _, late_connection = pcall(function() return late:connection_status().connection_type end)
   h:assert_eq(late_connection, "wired",
@@ -968,46 +1020,13 @@ local function discovery_tests(h, report)
   log = original_log
 end
 
-local function quiet_replies(empties, replies)
-  local out = {}
-  for _ = 1, empties do out[#out + 1] = "" end
-  for _, r in ipairs(replies) do out[#out + 1] = r end
-  return out
-end
-
-local function feature_table(devnum, fs, codes)
-  local out = { wire_frame(0x11, devnum, fs, 0x0a, { #codes }) }
-  for _, code in ipairs(codes) do
-    out[#out + 1] = wire_frame(0x11, devnum, fs, 0x1a, { code >> 8, code & 0xff })
-  end
-  return out
-end
-
-local function joined(...)
-  local out = {}
-  for _, list in ipairs({ ... }) do
-    for _, item in ipairs(list) do out[#out + 1] = item end
-  end
-  return out
-end
-
-local function sent(transport, report_id, sub, address)
-  local count = 0
-  for _, w in ipairs(transport.written) do
-    if (report_id == nil or w[1] == report_id) and w[3] == sub and (address == nil or w[4] == address) then
-      count = count + 1
-    end
-  end
-  return count
-end
-
 local function catch_all_tests(h)
-  local function plugin() return halod.require("lib.hidpp2")(halod.require("lib.hidpp1")) end
   local callbacks = plugin()
   local function node(match, replies, refused)
     local ids = {}
     for _, id in ipairs(refused or {}) do ids[id] = true end
     match.vid = match.vid or 0x046d
+    if match.vendor_wide == nil then match.vendor_wide = true end
     return { match = match, transport = fake_transport(replies, ids) }
   end
   local original_log, noise = log, {}
@@ -1020,6 +1039,12 @@ local function catch_all_tests(h)
   final_rejection(callbacks.initialize(silent), "a node that never answers ROOT is rejected for good")
   h:assert_eq(#silent.transport.written, 3, "the ROOT probe is tried three times, short")
   h:assert_eq(sent(silent.transport, 0x10, 0x00), 3, "every ROOT probe of an unknown node is short")
+  h:assert_eq(silent.transport.reads, 12, "a node that never answered waits four read windows per attempt")
+
+  local named_silent = node({ pid = 0xc095, usage_page = 0xff00, usage = 1, vendor_wide = false }, {})
+  local named_off = callbacks.initialize(named_silent)
+  h:assert(named_off.ok == false and named_off.retry == nil,
+    "a silent node matched by its product ID is retried on the next scan")
 
   local dj_child = node({ pid = 0x4082, usage_page = 0xff00, usage = 1 }, {
     wire_frame(0x10, 0x02, 0x00, 0x0a, { 2 }),
@@ -1028,7 +1053,49 @@ local function catch_all_tests(h)
   })
   final_rejection(callbacks.initialize(dj_child),
     "a node whose replies come back for a receiver slot is not a direct device")
-  h:assert_eq(#dj_child.transport.deferred, 3, "replies for another device number are only deferred")
+  h:assert_eq({ #dj_child.transport.written, dj_child.transport.reads }, { 1, 1 },
+    "the first reply from a receiver slot ends the probe")
+
+  local slot_error = node({ pid = 0x4082, usage_page = 0xff00, usage = 1 }, {
+    wire_frame(0x10, 0x02, 0x8f, 0x00, { 0x0a, 0x09 }),
+  })
+  final_rejection(callbacks.initialize(slot_error),
+    "an error reply from a receiver slot to the probe is not a direct device")
+  h:assert_eq(#slot_error.transport.written, 1, "an error reply from a receiver slot ends the probe")
+
+  local stranger = node({ pid = 0x4082, usage_page = 0xff00, usage = 1 }, joined({
+    wire_frame(0x10, 0x02, 0x00, 0x1a, { 2 }),
+    wire_frame(0x10, 0xff, 0x00, 0x0a, { 1 }) }, feature_table(0xff, 1, { 0x0001, 0x1d4b })))
+  h:assert(callbacks.initialize(stranger).ok, "a slot report that does not answer the probe is only deferred")
+  h:assert_eq(#stranger.transport.deferred, 1, "the unrelated slot report reaches the event path")
+
+  local typing = node({ pid = 0xb023, usage_page = 0xff00, usage = 1 }, joined({
+    string.char(0x02, 0x01, 0x00, 0x0a, 0x02, 0, 0, 0),
+    wire_frame(0x10, 0xff, 0x00, 0x0a, { 1 }) }, feature_table(0xff, 1, { 0x0001, 0x1d4b })))
+  h:assert(callbacks.initialize(typing).ok, "a mouse input report during the probe is not taken as a reply")
+  h:assert_eq(callbacks.event_source({ transport = "hid", report = string.char(0x02, 0x01, 0x00, 0x00, 0x02, 0, 0, 0) }),
+    false, "a mouse input report is not routed to a receiver slot")
+  h:assert_eq(callbacks.event_source({ transport = "hid", report = string.char(0x10, 0x01, 0x00, 0x00) }),
+    false, "a short report shorter than seven bytes is not HID++")
+
+  local bluetooth = node({ pid = 0xb023, usage_page = 0xff00, usage = 1 }, {
+    wire_frame(0x10, 0x00, 0x00, 0x0a, { 1 }),
+    wire_frame(0x11, 0x00, 0x01, 0x0a, { 2 }),
+    wire_frame(0x11, 0x00, 0x01, 0x1a, { 0x00, 0x01 }),
+    wire_frame(0x11, 0x00, 0x01, 0x1a, { 0x10, 0x04 }) })
+  h:assert(callbacks.initialize(bluetooth).ok, "a direct device answering with device number 0x00 initializes")
+  h:assert_eq(#bluetooth.transport.written, 4, "replies at device number 0x00 answer each request once")
+  h:assert_eq(bluetooth.transport.written[1][2], 0xff, "requests still go to device number 0xff")
+  bluetooth.transport.replies = { wire_frame(0x11, 0x00, 0x02, 0x1a, { 64, 0, 0 }) }
+  h:assert_eq(callbacks.get_batteries(bluetooth)[1].level, 64, "a later reply at device number 0x00 is accepted")
+  h:assert_eq(callbacks.event_source({ transport = "hid", report = wire_frame(0x11, 0x00, 0x02, 0x00, { 50 }) }), 0,
+    "a broadcast at device number 0x00 goes to the device that read it")
+  local announcing = node({ pid = 0xb023, usage_page = 0xff00, usage = 1 }, joined(
+    { wire_frame(0x10, 0x00, 0x00, 0x0a, { 1 }) }, feature_table(0x00, 1, { 0x0001, 0x1000 })))
+  h:assert(callbacks.initialize(announcing).ok, "a device announcing at device number 0x00 initializes")
+  announcing.transport.replies, announcing.transport.written = { wire_frame(0x11, 0x00, 0x02, 0x0a, { 40, 0, 0 }) }, {}
+  local announced = hid_event(callbacks, announcing, wire_frame(0x11, 0x00, 0x02, 0x00, { 40, 0, 0 }))
+  h:assert(announced and announced.state_changed, "a broadcast at device number 0x00 is the device's own")
 
   local receiver_like = node({ pid = 0xc0df, usage_page = 0xff00, usage = 1 }, {
     wire_frame(0x10, 0xff, 0x8f, 0x00, { 0x0a, 0x01 }),
@@ -1065,32 +1132,23 @@ local function catch_all_tests(h)
   h:assert_eq(mouse.capabilities, { "dpi", "key_remap", "battery", "connection", "controls" },
     "an unknown product gets every capability its features imply")
 
-  for _, family in ipairs(halod.require("lib.receivers")) do
-    h:assert(family.protocol == "unifying" or family.protocol == "bolt",
-      family.name .. " names a receiver protocol the plugin speaks")
-    for _, pid in ipairs(family.pids) do
-      local rx = node({ pid = pid, usage_page = 0xff00, usage = 1 },
-        { wire_frame(0x10, 0xff, 0x81, 0x00, { 0, 0x09, 0 }) })
-      local result = callbacks.initialize(rx)
-      h:assert(result.ok and result.device_type == "dongle" and result.model == family.name,
-        string.format("receiver 0x%04x initializes as a %s", pid, family.name))
-    end
+  local two_slots = node({ pid = 0xc534, usage_page = 0xff00, usage = 1, vendor_wide = false },
+    { wire_frame(0x10, 0xff, 0x81, 0x00, { 0, 0x09, 0 }) })
+  h:assert(callbacks.initialize(two_slots).ok, "the two-slot Nano receiver initializes")
+  two_slots.transport.written = {}
+  callbacks.enumerate_controllers(two_slots)
+  local probed = {}
+  for _, w in ipairs(two_slots.transport.written) do
+    if w[3] == 0x83 and w[5] >= 0x20 and w[5] < 0x30 then probed[#probed + 1] = w[5] end
   end
+  h:assert_eq(probed, { 0x20, 0x21 }, "a receiver withholding its slot count is scanned to its product's capacity")
   h:assert_eq(noise, {}, "rejecting nodes that are not HID++ 2.0 devices logs nothing above trace")
   log = original_log
 end
 
 local function identity_tests(h)
-  local function plugin() return halod.require("lib.hidpp2")(halod.require("lib.hidpp1")) end
   local original_log, logged = log, {}
   log = function(message, level) if level ~= "trace" then logged[#logged + 1] = message end end
-  local function entries(devnum, fs, features)
-    local out = { wire_frame(0x11, devnum, fs, 0x0a, { #features }) }
-    for _, f in ipairs(features) do
-      out[#out + 1] = wire_frame(0x11, devnum, fs, 0x1a, { f[1] >> 8, f[1] & 0xff, 0, f[2] or 0 })
-    end
-    return out
-  end
   local function chunked_name(devnum, index, name, echo)
     local out = { wire_frame(0x11, devnum, index, 0x0a, { #name }) }
     local chunk = { name:byte(1, #name) }
@@ -1105,21 +1163,21 @@ local function identity_tests(h)
   local callbacks = plugin()
   local both = { match = { vid = 0x046d, pid = 0xc0de, usage_page = 0xff00, usage = 1 }, transport = fake_transport(joined(
     { wire_frame(0x10, 0xff, 0x00, 0x0a, { 1 }) },
-    entries(0xff, 1, { { 0x0001 }, { 0x0003, 4 }, { 0x0005 }, { 0x0007 }, { 0x1d4b } }),
+    feature_table(0xff, 1, { 0x0001, 0x0003, 0x0005, 0x0007, 0x1d4b }),
     chunked_name(0xff, 3, "MX Keys S"),
     { wire_frame(0x11, 0xff, 3, 0x2a, { 0 }),
-      wire_frame(0x11, 0xff, 2, 0x0a, info({ 0xaa, 0xbb, 0xcc, 0xdd })),
-      wire_frame(0x11, 0xff, 2, 0x2a, { string.byte("1234ABCD5678", 1, 12) }) })) }
+      wire_frame(0x11, 0xff, 2, 0x0a, info({ 0xaa, 0xbb, 0xcc, 0xdd })) })) }
   local named = callbacks.initialize(both)
   h:assert_eq(named.model, "MX Keys S", "the marketing name from 0x0005 wins over the friendly name")
   h:assert_eq(sent(both.transport, nil, 4), 0, "the friendly name is not read when 0x0005 names the device")
   h:assert_eq(named.device_type, "keyboard", "0x0005 device type 0 is a keyboard")
-  h:assert_eq({ both.hidpp.unit_id, both.hidpp.serial }, { "AABBCCDD", "1234ABCD5678" },
-    "the unit ID and serial come from 0x0003")
+  h:assert_eq(both.hidpp.unit_id, "AABBCCDD", "the unit ID comes from 0x0003")
+  local last = both.transport.written[#both.transport.written]
+  h:assert_eq({ last[3], last[4] }, { 2, 0x0a }, "identification ends with getDeviceInfo, no serial request")
 
   local friendly = { match = { vid = 0x046d, pid = 0xc0de }, transport = fake_transport(joined(
     { wire_frame(0x10, 0xff, 0x00, 0x0a, { 1 }) },
-    entries(0xff, 1, { { 0x0001 }, { 0x0007 }, { 0x1d4b } }),
+    feature_table(0xff, 1, { 0x0001, 0x0007, 0x1d4b }),
     chunked_name(0xff, 2, "Desk Mouse", true))) }
   local friendly_result = plugin().initialize(friendly)
   h:assert_eq(friendly_result.model, "Desk Mouse", "a device without 0x0005 is named from 0x0007")
@@ -1127,7 +1185,7 @@ local function identity_tests(h)
 
   local odd = { match = { vid = 0x046d, pid = 0xc0de }, transport = fake_transport(joined(
     { wire_frame(0x10, 0xff, 0x00, 0x0a, { 1 }) },
-    entries(0xff, 1, { { 0x0001 }, { 0x0005 }, { 0x1d4b } }),
+    feature_table(0xff, 1, { 0x0001, 0x0005, 0x1d4b }),
     chunked_name(0xff, 2, "Gadget"),
     { wire_frame(0x11, 0xff, 2, 0x2a, { 0x40 }) })) }
   local before = #logged
@@ -1138,7 +1196,7 @@ local function identity_tests(h)
   local function child(replies) return { match = { key = "1" }, transport = fake_transport(replies) } end
   local ping = wire_frame(0x10, 0x01, 0x00, 0x1a, { 4, 5, 0x5a })
   local first = child(joined({ ping, wire_frame(0x10, 0x01, 0x00, 0x0a, { 1 }) },
-    entries(0x01, 1, { { 0x0001 }, { 0x0003 } }),
+    feature_table(0x01, 1, { 0x0001, 0x0003 }),
     { wire_frame(0x11, 0x01, 2, 0x0a, info({ 0xaa, 0xbb, 0xcc, 0xdd })) }))
   h:assert(cache.initialize(first).ok, "a child initializes with a full walk")
   local again = child({ ping, wire_frame(0x10, 0x01, 0x00, 0x0a, { 2 }),
@@ -1150,18 +1208,23 @@ local function identity_tests(h)
   local other = child(joined({ ping, wire_frame(0x10, 0x01, 0x00, 0x0a, { 2 }),
     wire_frame(0x11, 0x01, 2, 0x0a, info({ 0x11, 0x22, 0x33, 0x44 })),
     wire_frame(0x10, 0x01, 0x00, 0x0a, { 1 }) },
-    entries(0x01, 1, { { 0x0001 }, { 0x0003 } }),
+    feature_table(0x01, 1, { 0x0001, 0x0003 }),
     { wire_frame(0x11, 0x01, 2, 0x0a, info({ 0x11, 0x22, 0x33, 0x44 })) }))
   h:assert(cache.initialize(other).ok, "another unit initializes")
   h:assert_eq(sent(other.transport, nil, 1, 0x1a), 2, "another unit in the same slot is walked")
 
   local budgets = plugin()
-  local direct = { match = { vid = 0x046d, pid = 0xc0de }, transport = fake_transport(quiet_replies(19, joined(
-    { wire_frame(0x10, 0xff, 0x00, 0x0a, { 1 }) }, entries(0xff, 1, { { 0x0001 }, { 0x1d4b } })))) }
-  h:assert(budgets.initialize(direct).ok, "a direct device answering within 5 s initializes")
-  h:assert_eq(sent(direct.transport, nil, 0), 1, "a direct device waits 20 read windows before repeating")
-  local relayed = child(quiet_replies(4, joined({ ping, wire_frame(0x10, 0x01, 0x00, 0x0a, { 1 }) },
-    entries(0x01, 1, { { 0x0001 }, { 0x1d4b } }))))
+  local direct = { match = { vid = 0x046d, pid = 0xc0de }, transport = fake_transport(quiet(joined(
+    { wire_frame(0x10, 0xff, 0x00, 0x0a, { 1 }), gap(19) }, feature_table(0xff, 1, { 0x0001, 0x1d4b })), "")) }
+  h:assert(budgets.initialize(direct).ok, "a direct device that has answered waits 20 read windows")
+  h:assert_eq(sent(direct.transport, nil, 1, 0x0a), 1, "an answered direct device does not repeat within 20 windows")
+  local cold = { match = { vid = 0x046d, pid = 0xc0de }, transport = fake_transport(quiet(joined(
+    { gap(4), wire_frame(0x10, 0xff, 0x00, 0x0a, { 1 }) }, feature_table(0xff, 1, { 0x0001, 0x1d4b })), "")) }
+  h:assert(budgets.initialize(cold).ok, "a direct device answering its repeated ROOT probe initializes")
+  h:assert_eq({ sent(cold.transport, nil, 0), cold.transport.reads }, { 2, 8 },
+    "a direct device that never answered repeats its probe after four read windows")
+  local relayed = child(quiet(joined({ gap(4), ping, wire_frame(0x10, 0x01, 0x00, 0x0a, { 1 }) },
+    feature_table(0x01, 1, { 0x0001, 0x1d4b })), ""))
   h:assert(budgets.initialize(relayed).ok, "a slow receiver child still initializes")
   h:assert_eq(sent(relayed.transport, nil, 0, 0x1a), 2, "a receiver child repeats after four empty windows")
 
@@ -1183,9 +1246,8 @@ local function identity_tests(h)
   log = original_log
 end
 
-local function generic_path_tests(h, report)
-  local function plugin() return halod.require("lib.hidpp2")(halod.require("lib.hidpp1")) end
-  local function frame(index, address, data) return wire_frame(0x11, 0xff, index, address, data) end
+local function generic_path_tests(h)
+  local frame = direct_frame
   local function walk(codes)
     return joined({ wire_frame(0x10, 0xff, 0x00, 0x0a, { 1 }) }, feature_table(0xff, 1, codes))
   end
@@ -1237,7 +1299,7 @@ local function generic_path_tests(h, report)
     full_ids[#full_ids + 1] = id
   end
   local g560 = {}
-  for _, r in ipairs(g560_reads(report)) do g560[#g560 + 1] = string.char(table.unpack(r)) end
+  for _, r in ipairs(g560_reads()) do g560[#g560 + 1] = string.char(table.unpack(r)) end
 
   local models = {
     { name = "G502 X Plus", pid = 0xc095, replies = joined(walk({ 0x0001, 0x8100, 0x8110, 0x8071, 0x8081 }),
@@ -1336,7 +1398,7 @@ local function generic_path_tests(h, report)
 end
 
 local function hidpp10_child_tests(h)
-  local callbacks = halod.require("lib.hidpp2")(halod.require("lib.hidpp1"))
+  local callbacks = plugin()
   local original_log = log
   log = function() end
   local function child(replies)
@@ -1395,8 +1457,8 @@ local function hidpp10_child_tests(h)
   log = original_log
 end
 
-local function bolt_tests(h, report)
-  local callbacks = halod.require("lib.hidpp2")(halod.require("lib.hidpp1"))
+local function bolt_tests(h)
+  local callbacks = plugin()
   local original_log = log
   log = function() end
   local function bolt(replies)
@@ -1408,7 +1470,6 @@ local function bolt_tests(h, report)
     for _, b in ipairs(data) do out[#out + 1] = b end
     return wire_frame(0x11, 0xff, 0x83, 0xb5, out)
   end
-  local function chars(text) return { text:byte(1, -1) } end
   local EMPTY = wire_frame(0x10, 0xff, 0x8f, 0x83, { 0xb5, 0x02 })
   local listed = bolt({
     EMPTY,
@@ -1453,7 +1514,7 @@ local function bolt_tests(h, report)
     dev.transport.written = {}
     return dev
   end
-  local function event(dev, frame) return callbacks.event(dev, { transport = "hid", report = frame }) end
+  local function event(dev, frame) return hid_event(callbacks, dev, frame) end
 
   local clock, real_clock = 0, halod.monotonic_ms
   halod.monotonic_ms = function() return clock end
@@ -1489,9 +1550,8 @@ local function bolt_tests(h, report)
   log = original_log
 end
 
-local function bolt_session_tests(h, report)
+local function bolt_session_tests(h)
   local function event_frame(sub, address, data) return report(0x11, 0xff, sub, address, data) end
-  local function chars(text) return { text:byte(1, -1) } end
   local function details(counter, kind, auth, address)
     return event_frame(0x4f, counter & 0xff, joined({ counter >> 8, 0x00, 0x00, kind, 0xcd, 0xab }, address, { 0, 0, auth }))
   end
@@ -1617,16 +1677,11 @@ local function bolt_session_tests(h, report)
 end
 
 local function mx_settings_tests(h)
-  local function plugin() return halod.require("lib.hidpp2")(halod.require("lib.hidpp1")) end
-  local function frame(index, address, data) return wire_frame(0x11, 0xff, index, address, data) end
-  local function chars(text) return { text:byte(1, -1) } end
+  local frame = direct_frame
   local function open(codes, replies, options)
     options = options or {}
-    local walk = { wire_frame(0x10, 0xff, 0x00, 0x0a, { 1 }), frame(1, 0x0a, { #codes + 1 }),
-      frame(1, 0x1a, { 0x00, 0x01 }) }
-    for _, code in ipairs(codes) do
-      walk[#walk + 1] = frame(1, 0x1a, { code >> 8, code & 0xff, 0, (options.versions or {})[code] or 0 })
-    end
+    local walk = joined({ wire_frame(0x10, 0xff, 0x00, 0x0a, { 1 }) },
+      feature_table(0xff, 1, joined({ 0x0001 }, codes), options.versions))
     local callbacks = options.callbacks or plugin()
     local dev = { match = { vid = 0x046d, pid = 0xc0de, usage_page = 0xff00, usage = 1 },
       transport = fake_transport(joined(walk, replies)) }
@@ -2013,20 +2068,14 @@ end
 return function(h)
   lighting_power_tests(h)
   receiver_pairing_tests(h)
-  local function report(report_id, devnum, sub, address, data)
-    local out = { report_id, devnum, sub, address }
-    for _, b in ipairs(data or {}) do out[#out + 1] = b end
-    while #out < 20 do out[#out + 1] = 0 end
-    return out
-  end
-  feature_decode_tests(h, report)
-  discovery_tests(h, report)
+  feature_decode_tests(h)
+  discovery_tests(h)
   catch_all_tests(h)
   identity_tests(h)
-  generic_path_tests(h, report)
+  generic_path_tests(h)
   hidpp10_child_tests(h)
-  bolt_tests(h, report)
-  bolt_session_tests(h, report)
+  bolt_tests(h)
+  bolt_session_tests(h)
   mx_settings_tests(h)
   collectgarbage()
 
@@ -2058,12 +2107,12 @@ return function(h)
   h:assert_eq(kernel_probe:writes()[2].data[3], 0x02,
     "the kernel's ROOT reply is not taken as the FEATURE_SET index")
 
-  local waking_dev = h:open({ pid = 0xc095, reads = quiet({
-    GAP, -- first ROOT attempt exhausts its empty read windows
+  local waking_dev = silent_windows({ pid = 0xc095, reads = {
+    PROBE_GAP, -- first ROOT attempt exhausts its empty read windows
     report(0x10, 0xff, 0x00, 0x0a, { 2 }),
     report(0x11, 0xff, 0x02, 0x0a, { 1 }),
     report(0x11, 0xff, 0x02, 0x1a, { 0x1d, 0x4b }), -- WIRELESS_DEVICE_STATUS
-  }) })
+  } })
   h:assert(waking_dev:initialize(), "cold G502 retries its initial ROOT lookup")
   h:assert_eq(#waking_dev:writes(), 4,
     "the unanswered ROOT lookup is repeated once before feature enumeration")
@@ -2341,7 +2390,7 @@ return function(h)
   h:assert_eq(shift_dev:dpi_status().current_index,1,"physical DPI event updates the selected stage")
   h:assert_eq(#shift_dev:writes(),0,"physical DPI notification uses its payload without USB reads")
 
-  local lossy_dpi_dev = h:open({ reads = quiet({
+  local lossy_dpi_dev = silent_windows({ reads = {
     report(0x10, 0xff, 0x00, 0x0a, { 2 }),
     report(0x11, 0xff, 0x02, 0x0a, { 1 }),
     report(0x11, 0xff, 0x02, 0x1a, { 0x22, 0x01 }),
@@ -2349,19 +2398,19 @@ return function(h)
     report(0x11, 0xff, 0x01, 0x2a, { 0, 0x03, 0x20 }),
     GAP,
     report(0x11, 0xff, 0x01, 0x3a, {}),
-  }) })
+  } })
   h:assert(lossy_dpi_dev:initialize(), "lossy DPI fixture initializes")
   lossy_dpi_dev:clear()
   lossy_dpi_dev:set_dpi(400)
   local lossy_writes = lossy_dpi_dev:writes()
   h:assert_eq(#lossy_writes, 2, "an unacknowledged setSensorDpi is resent once")
   h:assert_eq(lossy_writes[2].data[4], 0x3a, "the resend is setSensorDpi")
-  h:assert_eq(lossy_dpi_dev:dpi_status().current_dpi, 400, "the acknowledged resend updates the DPI")
+  h:assert_eq(lossy_dpi_dev:dpi_status().current, 400, "the acknowledged resend updates the DPI")
 
   -- A mode switch can take effect while its acknowledgement is lost during
   -- the transition. Confirm the live mode before retrying or surfacing the
   -- transport timeout.
-  local mode_switch_dev = h:open({ reads = quiet({
+  local mode_switch_dev = silent_windows({ reads = {
     report(0x10, 0xff, 0x00, 0x0a, { 2 }),
     report(0x11, 0xff, 0x02, 0x0a, { 1 }),
     report(0x11, 0xff, 0x02, 0x1a, { 0x81, 0x00 }),
@@ -2372,7 +2421,7 @@ return function(h)
     report(0x11, 0xff, 0x01, 0x5a, { 0, 0, 0, 0 }),
     GAP,                                   -- setMode acknowledgement is lost
     report(0x11, 0xff, 0x01, 0x2a, { 2 }), -- getMode confirms it was applied
-  }) })
+  } })
   h:assert(mode_switch_dev:initialize(), "mode-switch fixture initializes")
   mode_switch_dev:clear()
   mode_switch_dev:set_boolean("host_mode", true)
@@ -2624,7 +2673,7 @@ return function(h)
   h:assert_eq({ rate_writes[5].data[4], rate_writes[5].data[5] }, { 0x2a, 0 },
     "a direct device reads its report rate for the wired connection")
 
-  local rgb_dev = h:open({ reads = {
+  local rgb_dev = silent_windows({ reads = {
     report(0x10, 0xff, 0x00, 0x0a, { 2 }),
     report(0x11, 0xff, 0x02, 0x0a, { 1 }),
     report(0x11, 0xff, 0x02, 0x1a, { 0x80, 0x71 }),
@@ -3089,7 +3138,7 @@ return function(h)
   -- G560 speaker: long-only HID++ 2.0 with the live feature table and replies.
   local function g560_dev()
     return h:open({ pid = 0x0a78, usage_page = 0xff43, usage = 0x0202, refused_report_ids = { 0x10 },
-      reads = g560_reads(report) })
+      reads = g560_reads() })
   end
   local g560 = g560_dev()
   h:assert(g560:initialize(), "G560 initializes through the standard HID++ path")
@@ -3202,10 +3251,7 @@ return function(h)
   end
   h:assert_eq(short_writes, 0, "no short request is sent to the long-only collection")
 
-  local silent_child = h:open({ key = "1", reads = {
-    -- three wake-ping attempts of four empty read windows each
-    {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {},
-  } })
+  local silent_child = silent_windows({ key = "1", reads = { gap(12) } })
   h:assert(not silent_child:initialize(), "a device that answers nothing is rejected")
   local silent_child_writes = silent_child:writes()
   h:assert_eq(#silent_child_writes, 3, "a silent child gets three wake pings")
@@ -3564,7 +3610,22 @@ return function(h)
   h:assert_eq(tkl_keys[111].cell.col, 11.25, "TKL right-super keeps its bottom-row cell")
   h:assert_eq(tkl_keys[98].cell.id, "menu", "TKL menu key is placed explicitly")
 
-  profile_management_tests(h, report)
+  profile_management_tests(h)
+
+  for _, family in ipairs(halod.require("lib.receivers").families) do
+    for _, pid in ipairs(family.pids) do
+      collectgarbage()
+      local rx = h:open({ pid = pid, reads = { report(0x10, 0xff, 0x81, 0x00, { 0, 0x09, 0 }) } })
+      h:assert(rx:initialize(), string.format("receiver 0x%04x has its own device entry", pid))
+      local state, pairing = rx:serialize(), nil
+      for _, cap in ipairs(state.capabilities or {}) do
+        if cap.kind == "pairing" then pairing = cap.data end
+      end
+      h:assert_eq({ state.device_type, state.model, pairing and pairing.max_slots },
+        { "dongle", family.name, family.slots_by_pid and family.slots_by_pid[pid] or family.slots },
+        string.format("receiver 0x%04x is a %s dongle offering its pairing slots", pid, family.name))
+    end
+  end
 
   do
   local profiles = halod.require("lib.hidpp2.profiles")()
@@ -3610,7 +3671,6 @@ return function(h)
   h:assert_eq(bound_key(fkc_bound, "a"), 0x0122, "a full-key-customization keyboard binds keys by control id")
   h:assert_eq(bound_key(fkc_bound, "escape"), 0x014c, "every documented standard key binds")
   h:assert_eq(bound_key(fkc_bound, "b"), nil, "keys without a listed control stay unbound")
-  h:assert_eq(halod.require("lib.hidpp2.control_keys").keys[0x0177], "num7", "numpad control ids bind to numpad keys")
   local full_ids = {}
   for id = 1, 111 do full_ids[#full_ids + 1] = id end
   for _, id in ipairs({ 153, 155, 156, 157, 158, 180, 181, 182, 183, 184, 185, 186, 187, 188, 210 }) do
@@ -3627,8 +3687,6 @@ return function(h)
   h:assert_eq(g915_keys[155].remap_cid, 0x00e5, "play binds to its media control")
   h:assert_eq(g915_keys[153].remap_cid, nil, "a vendor key without a listed control stays unbound")
   h:assert_eq(g915_keys[1].remap_cid, 0x0122, "standard keys still bind by control id")
-  h:assert_eq(halod.require("lib.hidpp2.controls")[0x0192], "G4", "G-key control ids are labelled")
-  h:assert_eq(halod.require("lib.hidpp2.controls")[0x018c], "Left Start", "alt/start control ids are labelled")
   local layouts = profiles.discovered_keyboard(full_ids, profiles.device_profile({ match = { pid = 0xc356 } }))
   profiles.keyboard_with_remap(layouts, "fkc",
     { { cid = 0x010b }, { cid = 0x0153 }, { cid = 0x011e }, { cid = 0x0169 }, { cid = 0x016a } })

@@ -46,11 +46,15 @@ local SPECIAL_ACTIONS = {
   end,
 }
 
+-- MOUSE_BUTTON_SPY event bits are big-endian: physical button n is bit n-1 of
+-- the u16, while cids here number the bytes little-endian (bit 8 = cid 9).
+local function spy_button(cid) return ((cid - 1) ~ 8) + 1 end
+
 local function onboard_defaults(p, buttons)
   local out = {}
   if not p then return out end
   for _, button in ipairs(buttons) do
-    local binding = p.buttons[((button.cid - 1) ~ 8) + 1]
+    local binding = p.buttons[spy_button(button.cid)]
     local action = binding and binding.kind == "special" and SPECIAL_ACTIONS[binding.code]
     local base = action and action(p)
     if base then out[#out + 1] = { cid = button.cid, base = base, shifted = { type = "native" } } end
@@ -224,6 +228,7 @@ return {
   device_profile = device_profile,
   eq_presets = eq_presets,
   onboard_defaults = onboard_defaults,
+  spy_button = spy_button,
   bind_gkeys_to_function_row = bind_gkeys_to_function_row,
   keyboard_with_remap = keyboard_with_remap,
   discovered_keyboard = discovered_keyboard,
