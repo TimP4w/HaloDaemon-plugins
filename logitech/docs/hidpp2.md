@@ -46,6 +46,8 @@ In the tables below, outgoing byte templates are the full report as `build_packe
 
 Resolving ADJUSTABLE_DPI (`0x2201`) on device `0x01`: send `10 01 00 01 22 01 00`; the reply's byte 0 is the index (e.g. `04`), used as byte 2 (`fi`) in every later call to that feature.
 
+A receiver child is pinged with ROOT getProtocolVersion before anything else. A child that answers it with a HID++ 1.0 `0x8F` error, sub-ID echo `0x00`, code `0x01` speaks only HID++ 1.0 and is published without a feature walk ([HID++ 1.0](hidpp1.md) §4).
+
 ### FEATURE_SET (`0x0001`) - full enumeration
 
 `enumerate_features` resolves FEATURE_SET via ROOT, reads its count, then calls `getFeatureId` for each index, building the whole `code → index` map at discovery. Each feature's flags and version are kept in `dev.hidpp.flags[code]` and `dev.hidpp.versions[code]`; `feature_version_at_least(dev, code, version)` gates a function that a later feature version added.

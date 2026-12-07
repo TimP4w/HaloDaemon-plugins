@@ -715,8 +715,9 @@ local function receiver_pairing_tests(h)
       frame(0x11, 0xff, 0x83, 0xb5, { 0x40, 0 }),
     })
     listed.receiver.max_slots = 1
-    h:assert_eq(callbacks.enumerate_controllers(listed)[1].device_type, expected,
-      string.format("pairing kind 0x%02x is a %s", kind, expected))
+    local record = callbacks.enumerate_controllers(listed)[1]
+    h:assert_eq(record.device_type, expected, string.format("pairing kind 0x%02x is a %s", kind, expected))
+    h:assert_eq(record.extra.kind, kind, string.format("pairing kind 0x%02x reaches the child", kind))
   end
 
   local cancelled = receiver({ ACK_B2 })
@@ -1335,6 +1336,66 @@ local function generic_path_tests(h, report)
   log = original_log
 end
 
+local function hidpp10_child_tests(h)
+  local callbacks = halod.require("lib.hidpp2")(halod.require("lib.hidpp1"))
+  local original_log = log
+  log = function() end
+  local function child(replies)
+    return { match = { index = 2, key = "2", name = "Logitech M510", kind = 2 }, transport = fake_transport(replies) }
+  end
+  local ROOT_REFUSED = wire_frame(0x10, 0x02, 0x8f, 0x00, { 0x1a, 0x01 })
+  local function absent(register) return wire_frame(0x10, 0x02, 0x8f, 0x81, { register, 0x02 }) end
+  local function register(address, data) return wire_frame(0x10, 0x02, 0x81, address, data) end
+
+  local m510 = child({ ROOT_REFUSED, absent(0x0d), register(0x07, { 5, 0, 0 }) })
+  local ok, result = pcall(callbacks.initialize, m510)
+  h:assert(ok, "a HID++ 1.0 child initializes without error")
+  h:assert_eq({ result.ok, result.model, result.device_type, result.capabilities },
+    { true, "Logitech M510", "mouse", { "battery", "connection" } },
+    "a HID++ 1.0 child takes its name and kind from the receiver's pairing record")
+  h:assert_eq({ m510.transport.written[2], m510.transport.written[3] },
+    { { 0x10, 0x02, 0x81, 0x0d, 0, 0, 0 }, { 0x10, 0x02, 0x81, 0x07, 0, 0, 0 } },
+    "the charge register is probed before the status register")
+  h:assert_eq(#m510.transport.written, 3, "a HID++ 1.0 child gets no HID++ 2.0 feature walk")
+
+  local plain = child({ ROOT_REFUSED, absent(0x0d), absent(0x07) })
+  local plain_result = callbacks.initialize(plain)
+  h:assert_eq(plain_result.capabilities, { "connection" }, "a HID++ 1.0 child without battery registers has no battery")
+  h:assert_eq(callbacks.get_batteries(plain), {}, "a HID++ 1.0 child without battery registers reports none")
+
+  local asleep = child({ wire_frame(0x10, 0x02, 0x8f, 0x00, { 0x1a, 0x09 }) })
+  h:assert_eq(callbacks.initialize(asleep).ok, false, "the receiver answering for a sleeping slot is not a HID++ 1.0 device")
+
+  local cases = {
+    { 0x0d, { 75, 0, 0x30 }, { 75, "discharging" } },
+    { 0x0d, { 10, 0, 0x5f }, { 10, "charging" } },
+    { 0x0d, { 100, 0, 0x90 }, { 100, "full" } },
+    { 0x0d, { 101, 0, 0x30 }, nil },
+    { 0x07, { 7, 0, 0 }, { 100, "discharging" } },
+    { 0x07, { 5, 0, 0 }, { 50, "discharging" } },
+    { 0x07, { 3, 0x21, 0 }, { 20, "charging" } },
+    { 0x07, { 1, 0x25, 0 }, { 5, "charging" } },
+    { 0x07, { 0, 0, 0 }, { 0, "discharging" } },
+    { 0x07, { 5, 0x23, 0 }, { 50, "charging" } },
+    { 0x07, { 7, 0x22, 0 }, { 100, "full" } },
+    { 0x07, { 0, 0x22, 0 }, { 100, "full" } },
+    { 0x07, { 0, 0x21, 0 }, nil },
+    { 0x07, { 2, 0, 0 }, nil },
+  }
+  for _, case in ipairs(cases) do
+    local reg, data, expected = case[1], case[2], case[3]
+    m510.hidpp10.battery = reg
+    m510.transport.replies = { register(reg, data) }
+    m510.transport.written = {}
+    local batteries = callbacks.get_batteries(m510)
+    local reading = batteries[1] and { batteries[1].level, batteries[1].status } or nil
+    h:assert_eq(reading, expected,
+      string.format("register 0x%02x reading %02x %02x %02x decodes", reg, data[1], data[2], data[3]))
+    h:assert_eq(m510.transport.written[1], { 0x10, 0x02, 0x81, reg, 0, 0, 0 }, "the battery register is read short")
+  end
+  log = original_log
+end
+
 return function(h)
   lighting_power_tests(h)
   receiver_pairing_tests(h)
@@ -1349,6 +1410,7 @@ return function(h)
   catch_all_tests(h)
   identity_tests(h)
   generic_path_tests(h, report)
+  hidpp10_child_tests(h)
 
   local dev = h:open({ reads = {
     report(0x10, 0xff, 0x00, 0x0a, { 2 }),             -- ROOT -> FEATURE_SET index

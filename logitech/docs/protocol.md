@@ -10,7 +10,7 @@ Logitech's proprietary protocol layered on USB HID: this page documents the shar
 
 Two distinct generations coexist over one shared wire frame:
 
-- **[HID++ 1.0](hidpp1.md)**: register-based, read/write a 9-bit register address. Used by the Unifying/Lightspeed receiver for pairing, device lists, and connect/disconnect notifications.
+- **[HID++ 1.0](hidpp1.md)**: register-based, read/write a 9-bit register address. Used by the Unifying/Lightspeed receiver for pairing, device lists, and connect/disconnect notifications, and by older paired devices.
 - **[HID++ 2.0](hidpp2.md)**: feature-enumerated, a device exposes a table of *features* (16-bit codes) whose runtime *indices* are discovered via the ROOT feature before any call. Used by modern mice, keyboards and headsets.
 
 The generation-specific register and feature tables live in their own pages above. [`lib/hidpp2.lua`](../lib/hidpp2.lua) holds the framing, the request path and the HID++ 2.0 features; [`lib/hidpp1.lua`](../lib/hidpp1.lua) holds the receiver register access; [`main.lua`](../main.lua) joins the two.
@@ -125,6 +125,7 @@ Used by [HID++ 2.0](hidpp2.md) ONBOARD_PROFILES sector writes (`crc16` in [`lib/
 
 - **Reply matching**: `dispatch` accepts a report whose device number, sub-ID and address byte match the request. Any other report is deferred to the event path.
 - **Error replies**: `[report ID, devnum, 0x8F/0xFF, sub-ID or feature index, address byte, error code, ...]`. `0x8F` is a HID++ 1.0 error from the receiver: it answers for a relayed request when the paired device is off or unknown, and for its own registers. `0xFF` is a HID++ 2.0 error from the device's feature. The two share one code space with different meanings (`0x08` is "unknown device" from the receiver, "busy" from a device), so the error message names its source. An error reply fails the request only when its sub-ID and address bytes match it; others are deferred.
+- **HID++ 1.0 devices**: a receiver child that answers the ROOT ping with a `0x8F` error, sub-ID echo `0x00` and code `0x01` speaks only HID++ 1.0 and is driven through registers ([HID++ 1.0](hidpp1.md), §4).
 - **Sleeping devices**: a receiver can answer for a sleeping slot with a zeroed record instead of an error, and can serve ROOT from its pairing cache. Before trusting a receiver child, the plugin pings it with ROOT getProtocolVersion carrying the echo byte `0x5A`; only the live device returns a non-zero protocol version with the echo. A zero FEATURE_SET index, or a feature walk that finds no feature, also means the device is asleep. A sleeping device fails `initialize` with `{ ok = false }`.
 
 ---

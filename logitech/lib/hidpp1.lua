@@ -50,7 +50,7 @@ return function(api)
           id = serial and ("logitech-" .. serial)
             or string.format("logitech_%04x_%d", wpid, slot),
           name = branded(paired_codename(dev, slot)), device_type = device_type(pair:byte(8)),
-          extra = { wpid = wpid },
+          extra = { wpid = wpid, kind = pair:byte(8) },
         }
       end
     end

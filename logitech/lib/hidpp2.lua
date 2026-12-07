@@ -464,7 +464,40 @@ local UNIFIED_STATUS = { [0] = "discharging", [1] = "charging", [2] = "charging"
 local ADC_STATUS = { [0x01] = "discharging", [0x03] = "charging", [0x07] = "full" }
 local VOLTAGE_CHARGE_STATUS = { [0] = "charging", [1] = "full", [2] = "unknown" }
 
+local HIDPP10_LEVELS = { [0] = 0, [1] = 5, [3] = 20, [5] = 50, [7] = 100 }
+local HIDPP10_CHARGE = { [0x30] = "discharging", [0x50] = "charging", [0x90] = "full" }
+
+local function hidpp10_battery_register(dev, devnum)
+  for _, register in ipairs({ 0x0d, 0x07 }) do
+    local ok, err = pcall(v1_read, dev, devnum, register)
+    if ok then return register end
+    local code, receiver = hidpp_error(err)
+    if not receiver or code ~= 0x02 then error(err, 0) end
+  end
+end
+
+local function hidpp10_battery(dev)
+  local state = dev.hidpp10
+  if not state.battery then return nil end
+  local reply = v1_read(dev, state.devnum, state.battery)
+  if state.battery == 0x0d then
+    local percent, charge = reply:byte(1) or 0, (reply:byte(3) or 0) & 0xf0
+    if percent > 100 then unknown_value(dev, "battery percentage", percent); return nil end
+    if not HIDPP10_CHARGE[charge] then unknown_value(dev, "battery charge state", charge) end
+    return percent, HIDPP10_CHARGE[charge] or "unknown"
+  end
+  local level, charging = reply:byte(1) or 0, reply:byte(2) or 0
+  local status = charging == 0 and "discharging" or (charging & 0x21) == 0x21 and "charging"
+    or (charging & 0x22) == 0x22 and "full" or nil
+  if not status then unknown_value(dev, "battery charging state", charging); status = "unknown" end
+  if status == "full" then return 100, status end
+  if level == 0 and status == "charging" then return nil end
+  if not HIDPP10_LEVELS[level] then unknown_value(dev, "battery level", level); return nil end
+  return HIDPP10_LEVELS[level], status
+end
+
 local function battery_reading(dev)
+  if dev.hidpp10 then return hidpp10_battery(dev) end
   local state = dev.hidpp
   if not state then return nil end
   local features, devnum = state.features, state.devnum
@@ -820,6 +853,18 @@ local function write_eq_bands(dev, values)
   for i = 1, eq.count do eq.result.bands[i].value = applied[i] end
 end
 
+local function hidpp10_device(err)
+  local code, receiver = hidpp_error(err)
+  return receiver and code == 0x01 and tostring(err):find("feature index 0x00", 1, true) ~= nil
+end
+
+local function describe_hidpp10(dev, devnum)
+  dev.hidpp10 = { devnum = devnum, battery = hidpp10_battery_register(dev, devnum) }
+  return { ok = true, model = dev.match.name or UNNAMED_DEVICE,
+    device_type = paired_device_type(dev, dev.match.kind),
+    capabilities = dev.hidpp10.battery and { "battery", "connection" } or { "connection" } }
+end
+
 local function describe_device(dev)
   -- Direct USB devices use 0xff. Receiver children are added through the
   -- controller-discovery path and carry their paired slot in dev.match.index.
@@ -842,7 +887,11 @@ local function describe_device(dev)
   local devnum = tonumber(dev.match.key) or dev.match.index or DIRECT
   -- A cold direct device can take longer than one transport window to
   -- answer its first ROOT request.
-  local walk = retry(discover, dev, devnum)
+  local found, walk = pcall(retry, discover, dev, devnum)
+  if not found then
+    if devnum ~= DIRECT and hidpp10_device(walk) then return describe_hidpp10(dev, devnum) end
+    error(walk, 0)
+  end
   local features = walk.features
   dev.hidpp = { devnum = devnum, features = features, versions = walk.versions, flags = walk.flags }
   local profile = device_profile(dev)

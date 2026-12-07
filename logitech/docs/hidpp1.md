@@ -1,8 +1,8 @@
 # HID++ 1.0 - register protocol
 
-The older, **register-based** half of [HID++](protocol.md). A flat address space of 9-bit *registers* read/written with sub-IDs `0x80`–`0x83`. Used by every Unifying/Lightspeed receiver for pairing, device lists, and connection notifications. Modern feature-based devices use [HID++ 2.0](hidpp2.md) instead.
+The older, **register-based** half of [HID++](protocol.md). A flat address space of 9-bit *registers* read/written with sub-IDs `0x80`–`0x83`. Used by every Unifying/Lightspeed receiver for pairing, device lists, and connection notifications, and by older paired devices for everything (§4). Modern feature-based devices use [HID++ 2.0](hidpp2.md) instead.
 
-Code: [`lib/hidpp1.lua`](../lib/hidpp1.lua) holds register access and paired-child enumeration; receiver initialization, pairing and the notification handling live in [`lib/hidpp2.lua`](../lib/hidpp2.lua). See [protocol.md](protocol.md) for the shared frame format.
+Code: [`lib/hidpp1.lua`](../lib/hidpp1.lua) holds register access and paired-child enumeration; receiver initialization, pairing, the notification handling and HID++ 1.0 devices live in [`lib/hidpp2.lua`](../lib/hidpp2.lua). See [protocol.md](protocol.md) for the shared frame format.
 
 **Credits:** Solaar (GPL-2.0-or-later): `hidpp10.py`, `receiver.py` by Daniel Pavel and contributors.
 
@@ -43,9 +43,10 @@ Registers (`v1/mod.rs`):
 | `0x0002` | device count | write `[0x02]` → receiver announces every paired slot with a `0x41`; read → paired count in reply **byte 1** |
 | `0x02B5` | `REG_RECEIVER_INFO` | sub-param `INFO_RECEIVER 0x03` → receiver serial in bytes 2–5, pairing-slot count in byte 7; pairing records `INFO_PAIRING 0x20` / `INFO_EXTENDED_PAIRING 0x30` / `INFO_DEVICE_NAME 0x40`, each `+ devnum − 1` |
 | `0x00B2` | `REG_RECEIVER_PAIRING` | open/close the pairing lock and unpair a slot (Unifying-style); see §2 |
+| `0x0007`, `0x000D` | battery status, battery charge | read from a paired HID++ 1.0 device; see §4 |
 | `0x00F1` | firmware info | param `0x01`/`0x02` = firmware major.minor / build, `0x03` = bootloader (not used) |
 
-`INFO_DEVICE_NAME` replies `[selector, length, name…]`. Every paired device is named `Logitech <name>` from this record, so it is identified even while asleep; the plugin keeps no name table. Its type comes from the kind nibble of the pairing record.
+`INFO_DEVICE_NAME` replies `[selector, length, name…]`. Every paired device is named `Logitech <name>` from this record, so it is identified even while asleep; the plugin keeps no name table. Its type comes from the kind nibble of the pairing record. Each child record carries the wpid and the raw kind byte in `extra`, so the child sees them as `dev.match.wpid` and `dev.match.kind`.
 
 ---
 
@@ -125,3 +126,19 @@ A close with code `0x00` means only that the lock closed without an error. The s
 | `0x03` | too-many-devices |
 | `0x06` | sequence-timeout |
 
+---
+
+## 4. HID++ 1.0 devices
+
+A receiver child is pinged with the HID++ 2.0 ROOT getProtocolVersion request ([HID++ 2.0](hidpp2.md)). A device that speaks only HID++ 1.0 reads that request as an unknown register and answers with a `0x8F` error whose sub-ID echo is `0x00` and whose code is `0x01` (invalid sub-ID). Such a child is published as a HID++ 1.0 device: its name is `dev.match.name` and its type comes from `dev.match.kind`, both from the receiver's pairing records (§2), and it gets no feature walk. Any other error code on the ping (the receiver answering for a sleeping or unknown slot) keeps the child unpublished until the next scan.
+
+### Battery
+
+Two registers report the battery; `initialize` reads `0x000D` and then `0x0007` from the device (short reads, `10 dd 81 <reg> 00 00 00`). The first that answers is the one the device has, and the child declares the `battery` capability. Error `0x02` (invalid address) means the register is not implemented; any other error ends `initialize` as for a sleeping device. A device that refuses both has no battery.
+
+| Register | Reply | Level | Status |
+|----------|-------|-------|--------|
+| `0x000D` charge | `[percent, _, state]` | `percent`; a value above 100 gives no reading | high nibble of `state`: `0x30` discharging, `0x50` charging, `0x90` full |
+| `0x0007` status | `[level, charging, _]` | `0` → 0, `1` → 5, `3` → 20, `5` → 50, `7` → 100; any other value gives no reading | `charging`: `0` discharging, else `& 0x21 == 0x21` charging, else `& 0x22 == 0x22` full |
+
+On `0x0007`, a full state reads as 100 whatever the level byte says, and a level of `0` while charging gives no reading. An unknown state is reported as `unknown` and logged once.
