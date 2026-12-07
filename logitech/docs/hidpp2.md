@@ -144,6 +144,8 @@ Flags, as decoded by the kernel's `hid-logitech-hidpp`:
 | getReportRate (`0x20`) | `11 dd fi 21 <conn> ··` | `[connection type]` | `0` wired for a direct device, `1` gaming wireless for a receiver child; reply byte 0 = current rate index |
 | setReportRate (`0x30`) | `11 dd fi 31 <idx> ··` | `[rate_idx]` | requires host mode |
 
+A function `0x00` report with software ID 0 announces a rate change on the device; the plugin re-reads getReportRate and publishes the selection through `read_status`.
+
 **Report-rate bitmaps.** REPORT_RATE units are **milliseconds** (bit *i* ⇒ `(i+1)` ms). EXT_REPORT_RATE units are **table indices**: the 7-entry `EXT_REPORT_RATES` table maps each index to a `(label, ms)` (8/4/2/1 ms, then 500/250/125 µs which all store ms = 0). `read_report_rates` normalises both into a `Vec<ReportRateOption { wire_index, ms, label }>` so the device matches the current selection by `wire_index`, never re-deriving sub-ms rates from ms.
 
 **Host-mode dance.** A rate change is only honoured in host mode, so `ChoiceCapability::set_choice` brackets it: read mode → if onboard, `set_onboard_mode(host=true)` → `set_report_rate(wire_index, ext)` → `set_onboard_mode(host=false)` → re-enable SW RGB control (the firmware reclaims the LEDs on the onboard transition). Already-host devices skip the bracketing.
@@ -235,7 +237,7 @@ F-row inversion (media keys vs F1–F12). Both functions carry a host index; `0x
 | getGlobalFnInversion (`0x00`) | `11 dd fi 01 FF ··` | `[host]` | reply `[host, inverted, default, caps]`; byte 1 ≠ 0 = inverted |
 | setGlobalFnInversion (`0x10`) | `11 dd fi 11 <host> <0/1> ··` | `[host, state]` | reply echoes `[host, state, default, caps]` |
 
-Reads address `0xFF`. A write addresses the current host slot read from HOSTS_INFO (`0x1815`) function `0x00`, reply byte 3; only a keyboard without HOSTS_INFO is written at `0xFF`. A write whose echoed state differs from the requested one fails.
+A long report on this feature with software ID 0 announces a change (Fn+Esc on the keyboard, or another host); the plugin re-reads the state with host `0xFF` and never writes. Reads address `0xFF`. A write addresses the current host slot read from HOSTS_INFO (`0x1815`) function `0x00`, reply byte 3; only a keyboard without HOSTS_INFO is written at `0xFF`. A write whose echoed state differs from the requested one fails.
 
 ### HOSTS_INFO (`0x1815`)
 

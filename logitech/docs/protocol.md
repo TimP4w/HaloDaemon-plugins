@@ -116,8 +116,18 @@ Used by [HID++ 2.0](hidpp2.md) ONBOARD_PROFILES sector writes (`crc16` in [`lib/
 Reports that no request claims reach `event_source`, which routes them before `event` runs:
 
 - **`0x41` and `0x4A`** (receiver connection and pairing-lock notifications) go to the receiver root, whatever their device number. Their byte 3 is data, not a software ID.
-- **A non-zero software-ID nibble** in byte 3 marks a late reply to one of the plugin's own requests; it is dropped. Device notifications carry software ID 0.
+- **Software ID `0x0A`** in byte 3 marks a late reply to one of the plugin's own requests; it is dropped. HID++ 1.0 register replies and both error classes (sub-ID `0x80` and above) are dropped too.
+- **Any other software ID** is another HID++ application's traffic (software ID 1 is the kernel's `hid-logitech-hidpp`). It reaches `event`, where it only triggers the setting re-read below; nothing else handles it. Device notifications carry software ID 0.
 - **Device numbers `1..=6`** go to the receiver child in that slot; everything else goes to the device that read it.
+
+**Setting changes.** A setting the device can change on its own (a key combination, another host, another application) is re-read when the device announces it, and `event` returns `state_changed`. The broadcast path only reads; it never writes a setting back. The table `SETTING_BROADCASTS` in [`lib/hidpp2.lua`](../lib/hidpp2.lua) lists each feature with the reports that announce a change and the read that follows:
+
+| Feature | Announcement (software ID 0) | Re-read |
+| --- | --- | --- |
+| K375S_FN_INVERSION (`0x40A3`) | any long report | getGlobalFnInversion for host `0xFF` |
+| EXT_REPORT_RATE (`0x8061`) | function `0x00` | getReportRate for the device's connection type |
+
+A report on one of these features from another software ID is a reply to another application, which may have changed the setting, so any function triggers the same re-read. The re-read report rate reaches the host through `read_status`, which returns the selected `report_rate` choice.
 
 See [HID++ 1.0](hidpp1.md) for the receiver notifications.
 

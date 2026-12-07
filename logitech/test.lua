@@ -792,6 +792,81 @@ local function discovery_tests(h, report)
     transport = fake_transport({ wide, wire_frame(0x10, 0xff, 0x80, 0xb2, {}) }) }
   callbacks.start_pairing(wide_rx, 30)
   h:assert_eq(#wide_rx.transport.deferred[1], 64, "a 64-byte report read during a request is deferred whole")
+
+  local function fn_dev()
+    local dev = h:open({ pid = 0xc352, reads = {
+      report(0x10, 0xff, 0x00, 0x0a, { 2 }),
+      report(0x11, 0xff, 0x02, 0x0a, { 1 }),
+      report(0x11, 0xff, 0x02, 0x1a, { 0x40, 0xa3, 0, 0 }),
+      report(0x11, 0xff, 0x01, 0x0a, { 0xff, 1, 0, 1 }),
+    } })
+    h:assert(dev:initialize(), "fn-inversion broadcast fixture initializes")
+    dev:clear()
+    return dev
+  end
+  local function changed(outcomes)
+    for _, outcome in ipairs(outcomes) do if outcome.state_changed then return true end end
+    return false
+  end
+  local function only_fn_read(dev, message)
+    local writes = dev:writes()
+    h:assert_eq(#writes, 1, message .. ": one request")
+    local first = writes[1] and writes[1].data or {}
+    h:assert_eq({ first[3], first[4], first[5] }, { 0x01, 0x0a, 0xff },
+      message .. ": the request is the Fn-inversion read")
+  end
+
+  local broadcast = fn_dev()
+  broadcast:queue_event(report(0x11, 0xff, 0x01, 0x00, { 0xff, 0, 0, 1 }))
+  broadcast:queue_read(report(0x11, 0xff, 0x01, 0x0a, { 0xff, 0, 0, 1 }))
+  h:assert(changed(broadcast:pump_events()), "an Fn-inversion broadcast reports a state change")
+  only_fn_read(broadcast, "an Fn-inversion broadcast")
+
+  local short = fn_dev()
+  short:queue_event({ 0x10, 0xff, 0x01, 0x00, 0xff, 0, 0 })
+  h:assert(not changed(short:pump_events()), "a short report on Fn inversion is not a broadcast")
+  h:assert_eq(#short:writes(), 0, "a short report on Fn inversion reads nothing")
+
+  local foreign = fn_dev()
+  foreign:queue_event(report(0x11, 0xff, 0x01, 0x13, { 0xff, 0, 0, 1 }))
+  foreign:queue_read(report(0x11, 0xff, 0x01, 0x0a, { 0xff, 0, 0, 1 }))
+  h:assert(changed(foreign:pump_events()), "another application's Fn-inversion reply reports a state change")
+  only_fn_read(foreign, "another application's Fn-inversion reply")
+
+  local own = fn_dev()
+  own:queue_event(report(0x11, 0xff, 0x01, 0x1a, { 0xff, 0, 0, 1 }))
+  h:assert(not changed(own:pump_events()), "a late reply to our own request is dropped")
+  h:assert_eq(#own:writes(), 0, "a late reply to our own request reads nothing")
+
+  local rate = h:open({ reads = {
+    report(0x10, 0xff, 0x00, 0x0a, { 2 }),
+    report(0x11, 0xff, 0x02, 0x0a, { 1 }),
+    report(0x11, 0xff, 0x02, 0x1a, { 0x80, 0x61 }),
+    report(0x11, 0xff, 0x01, 0x1a, { 0, 0x09 }),
+    report(0x11, 0xff, 0x01, 0x2a, { 3 }),
+  } })
+  h:assert(rate:initialize(), "report-rate broadcast fixture initializes")
+  rate:clear()
+  rate:queue_event(report(0x11, 0xff, 0x01, 0x20, { 0 }))
+  h:assert(not changed(rate:pump_events()), "another report-rate function is not a broadcast")
+  rate:queue_event(report(0x11, 0xff, 0x01, 0x00, { 0 }))
+  rate:queue_read(report(0x11, 0xff, 0x01, 0x2a, { 0 }))
+  h:assert(changed(rate:pump_events()), "a report-rate broadcast reports a state change")
+  local rate_writes = rate:writes()
+  h:assert_eq(#rate_writes, 1, "a report-rate broadcast sends one request")
+  local rate_read = rate_writes[1] and rate_writes[1].data or {}
+  h:assert_eq({ rate_read[4], rate_read[5] }, { 0x2a, 0 },
+    "a report-rate broadcast re-reads the current rate")
+  rate:poll_sensors()
+  local selected
+  for _, cap in ipairs(rate:serialize().capabilities or {}) do
+    if cap.kind == "choice" then
+      for _, control in ipairs(cap.data or {}) do
+        if control.key == "report_rate" then selected = control.selected end
+      end
+    end
+  end
+  h:assert_eq(selected, 0, "the re-read report rate reaches the host")
 end
 
 return function(h)

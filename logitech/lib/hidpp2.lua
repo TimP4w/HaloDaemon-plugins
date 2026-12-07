@@ -478,14 +478,24 @@ local function keyboard_layout(dev)
   return ({ [1] = "u_s", [13] = "c_h", [14] = "i_t" })[country] or "unknown"
 end
 
+local function current_report_rate(dev, index, ext)
+  local devnum = dev.hidpp.devnum
+  local connection = ext and bytes(devnum == DIRECT and 0 or 1) or nil
+  return request(dev, devnum, index, ext and 0x20 or 0x10, connection):byte(1)
+end
+
+local function selected_report_rate(rates)
+  for i, option in ipairs(rates.options) do if option.wire == rates.current then return i - 1 end end
+  return 0
+end
+
 local function report_rates(dev)
   local state = dev.hidpp
   local index, ext = state.features[EXT_REPORT_RATE], true
   if not index then index, ext = state.features[REPORT_RATE], false end
   if not index then return nil end
   local flags_reply = request(dev, state.devnum, index, ext and 0x10 or 0x00)
-  local connection = ext and bytes(state.devnum == DIRECT and 0 or 1) or nil
-  local current = request(dev, state.devnum, index, ext and 0x20 or 0x10, connection):byte(1)
+  local current = current_report_rate(dev, index, ext)
   local flags = ext and (((flags_reply:byte(1) or 0) << 8) | (flags_reply:byte(2) or 0)) or (flags_reply:byte(1) or 0)
   local labels = { "8ms", "4ms", "2ms", "1ms", "500µs", "250µs", "125µs" }
   local options = {}
@@ -807,8 +817,7 @@ local function describe_device(dev)
   local rates = report_rates(dev)
   if rates and #rates.options > 0 then
     dev.report_rates = rates
-    local selected = 0
-    for i, option in ipairs(rates.options) do if option.wire == rates.current then selected = i - 1 end end
+    local selected = selected_report_rate(rates)
     declare("choices", { key = "report_rate", label = "Report rate", options = rates.options,
       default = selected, category = "Performance" }, selected)
   end
@@ -977,6 +986,39 @@ local function known_slot(dev, slot)
   return false
 end
 
+local SETTING_BROADCASTS = {
+  [K375S_FN_INVERSION] = {
+    announced = function(report) return report:byte(1) == LONG end,
+    reread = function(dev)
+      if not dev.fn_inversion then return false end
+      dev.fn_inversion.value = (feature(dev, K375S_FN_INVERSION, 0x00, bytes(0xff)):byte(2) or 0) ~= 0
+      return true
+    end,
+  },
+  [EXT_REPORT_RATE] = {
+    announced = function(report) return (report:byte(4) >> 4) == 0 end,
+    reread = function(dev)
+      local rates = dev.report_rates
+      if not rates or not rates.ext then return false end
+      rates.current = current_report_rate(dev, rates.index, true)
+      return true
+    end,
+  },
+}
+
+local function setting_changed(dev, report)
+  local state = dev.hidpp
+  if not state or report:byte(2) ~= state.devnum then return nil end
+  for code, setting in pairs(SETTING_BROADCASTS) do
+    if state.features[code] == report:byte(3) then
+      if (report:byte(4) & 0x0f) == 0 and not setting.announced(report) then return nil end
+      local ok, changed = pcall(setting.reread, dev)
+      if not ok then log("logitech: setting re-read failed: " .. tostring(changed), "debug") end
+      return ok and changed and { state_changed = true } or nil
+    end
+  end
+end
+
 callbacks = {
   event_source = function(event)
     local report = event.report
@@ -988,7 +1030,7 @@ callbacks = {
     if sub == 0x4a or sub == 0x41 then return 0 end
     -- Replies/ACKs carry our non-zero software-id nibble. They are not input
     -- notifications and must not queue behind animation frames.
-    if (report:byte(4) & 0x0f) ~= 0 then return false end
+    if sub >= 0x80 or (report:byte(4) & 0x0f) == SW_ID then return false end
     -- Receiver lifecycle notifications belong to the physical root even when
     -- a 0x41 connection event carries the newly allocated child devnum.
     local devnum = report:byte(2)
@@ -1112,6 +1154,9 @@ callbacks = {
         return { state_changed = true, children_changed = true }
       end
     end
+    local setting = setting_changed(dev, event.report)
+    if setting then return setting end
+    if ((event.report:byte(4) or 0) & 0x0f) ~= 0 then return nil end
     if dev.onboard and report_devnum == dev.hidpp.devnum
         and sub == dev.hidpp.features[ONBOARD_PROFILES] then
       local address = event.report:byte(4)
@@ -1175,7 +1220,10 @@ callbacks = {
       steps = steps, available_dpis = dev.available_dpis, onboard = onboard,
       mode_control = dev.onboard and "host_mode" or nil, current = current }
   end,
-  read_status = function(_dev) return {} end,
+  read_status = function(dev)
+    if not dev.report_rates then return {} end
+    return { choices = { report_rate = selected_report_rate(dev.report_rates) } }
+  end,
   key_remap_host_mode = function(dev)
     return not dev.onboard or dev.onboard.mode == 2
   end,
