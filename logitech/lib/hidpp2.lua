@@ -986,6 +986,15 @@ local function known_slot(dev, slot)
   return false
 end
 
+local RESCAN_SETTLE_MS = 5000
+
+local function request_rescan(dev)
+  local now = halod.monotonic_ms()
+  if dev.rescan_requested_at and now - dev.rescan_requested_at < RESCAN_SETTLE_MS then return nil end
+  dev.rescan_requested_at = now
+  return true
+end
+
 local SETTING_BROADCASTS = {
   [K375S_FN_INVERSION] = {
     announced = function(report) return report:byte(1) == LONG end,
@@ -1037,6 +1046,7 @@ callbacks = {
     return devnum >= 1 and devnum <= 6 and devnum or 0
   end,
   enumerate_controllers = function(dev)
+    dev.rescan_requested_at = nil
     local children = receiver_children(dev)
     -- Pairing status is serialized for every GUI state frame. Keep the result
     -- of the explicit discovery/reconciliation pass so serialization does not
@@ -1148,10 +1158,11 @@ callbacks = {
         local online = ((event.report:byte(5) or 0x40) & 0x40) == 0
         dev.slot_online = dev.slot_online or {}
         dev.slot_online[report_devnum] = online
-        if dev.pairing_state == "listening" and online and not known_slot(dev, report_devnum) then
+        local known = known_slot(dev, report_devnum)
+        if dev.pairing_state == "listening" and online and not known then
           dev.pairing_state, dev.pairing_error, dev.pairing_linked = "paired", nil, true
         end
-        return { state_changed = true, children_changed = true }
+        return { state_changed = true, children_changed = (online or not known) and request_rescan(dev) or nil }
       end
     end
     local setting = setting_changed(dev, event.report)

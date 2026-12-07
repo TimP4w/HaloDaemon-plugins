@@ -731,6 +731,22 @@ local function receiver_pairing_tests(h)
   local silent = receiver({}, { MOUSE })
   h:assert(not pcall(callbacks.unpair, silent, 1), "an unanswered unpair fails")
   h:assert_eq(#callbacks.pairing_status(silent).slots, 1, "an unanswered unpair keeps the child listed")
+
+  local clock = 0
+  halod.monotonic_ms = function() return clock end
+  local burst = receiver({}, { MOUSE })
+  local announced = {}
+  for slot = 1, 3 do announced[slot] = event(burst, connection(slot, 0x02)).children_changed end
+  h:assert_eq({ announced[1], announced[2], announced[3] }, { true, nil, nil },
+    "a burst of slot announcements requests one rescan")
+  callbacks.enumerate_controllers(burst)
+  h:assert(event(burst, connection(2, 0x02)).children_changed, "an announcement after the rescan requests another")
+  clock = clock + 5000
+  h:assert(event(burst, connection(3, 0x02)).children_changed, "an unanswered rescan request expires")
+  local sleeping = receiver({}, { MOUSE })
+  local lost = event(sleeping, connection(1, 0x42))
+  h:assert_eq({ lost.state_changed, lost.children_changed }, { true, nil },
+    "a paired slot losing its link updates its state without a rescan")
 end
 
 local function wire_frame(report_id, devnum, sub, address, data)

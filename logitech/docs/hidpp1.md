@@ -95,6 +95,8 @@ Sent for **both** connect and disconnect, and once per paired slot after a `0x00
 
 The plugin keeps the last link state per slot; `pairing_status` reports a slot connected only while its last announcement had the link established. While the pairing lock is listening, an announcement with the link established for a slot that is not already paired completes the pairing.
 
+An announcement for an unknown slot, or one with the link established, asks the daemon to rescan the receiver's children (`children_changed`); a known slot losing its link only updates its state. Requests are coalesced: after one is made, further announcements ask for nothing until the daemon's rescan calls `enumerate_controllers`, or for 5 s if no rescan follows. The burst that answers the `0x0002 [02]` write at initialization therefore costs one rescan, not one per paired slot.
+
 Examples (trailing bytes vary per device):
 
 | Bytes 4–6 | Meaning |
