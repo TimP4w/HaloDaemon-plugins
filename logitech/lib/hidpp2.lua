@@ -16,6 +16,7 @@ local DIRECT = 0xff
 local SW_ID = 0x0a
 
 local FEATURE_SET = 0x0001
+local DEVICE_INFORMATION = 0x0003
 local DEVICE_NAME = 0x0005
 local DEVICE_FRIENDLY_NAME = 0x0007
 
@@ -86,6 +87,11 @@ local MAX_EMPTY_WINDOWS = 4
 -- normal empty-window allowance; profile-management calls wait these out.
 local PATIENT_BUDGET_MS = 4000
 local PATIENT_EMPTY_WINDOWS = 100
+-- A device reached without a receiver can sit behind a Bluetooth link that
+-- drops reports, so each request and the whole initialize probe wait longer.
+local DIRECT_BUDGET_MS = 5000
+local DIRECT_EMPTY_WINDOWS = 20
+local PROBE_BUDGET_MS = 25000
 
 -- The two error classes share one code space with different meanings: a 0x8f
 -- reply is the receiver's own HID++ 1.0 verdict on the relayed request (the
@@ -160,8 +166,13 @@ local function selected(reply, selector)
 end
 
 local function dispatch(dev, devnum, sub, address, selector, patient)
-  local deadline = halod.monotonic_ms() + (patient and PATIENT_BUDGET_MS or DISPATCH_BUDGET_MS)
+  local budget = patient and PATIENT_BUDGET_MS or DISPATCH_BUDGET_MS
   local max_empty = patient and PATIENT_EMPTY_WINDOWS or MAX_EMPTY_WINDOWS
+  if dev.direct_link then
+    budget, max_empty = math.max(budget, DIRECT_BUDGET_MS), math.max(max_empty, DIRECT_EMPTY_WINDOWS)
+  end
+  local deadline = halod.monotonic_ms() + budget
+  if dev.probe_deadline then deadline = math.min(deadline, dev.probe_deadline) end
   local empties = 0
   while halod.monotonic_ms() < deadline do
     local reply = dev.transport:read_any(MAX_REPORT_BYTES)
@@ -174,9 +185,13 @@ local function dispatch(dev, devnum, sub, address, selector, patient)
       if reply:byte(2) ~= devnum then
         dev.transport:defer_event(reply)
       elseif rsub == 0x8f or rsub == 0xff then
-        if reply:byte(4) == sub and reply:byte(5) == address then error_response(reply) end
+        if reply:byte(4) == sub and reply:byte(5) == address then
+          if rsub == 0xff then dev.hidpp_answered = true end
+          error_response(reply)
+        end
         dev.transport:defer_event(reply)
       elseif rsub == sub and reply:byte(4) == address and selected(reply, selector) then
+        dev.hidpp_answered = true
         return reply:sub(5)
       else
         dev.transport:defer_event(reply)
@@ -190,21 +205,15 @@ local function request(dev, devnum, feature_index, func, args, patient, accept)
   args = args or ""
   local long = dev.long_only or feature_index ~= 0 or #args > 3
   local address = func | SW_ID
-  if long then
-    send(dev, packet(devnum, feature_index, address, args, true))
-    return dispatch(dev, devnum, feature_index, address, accept, patient)
+  if not long and not pcall(send, dev, packet(devnum, feature_index, address, args, false)) then
+    dev.long_only, long = true, true
   end
-  -- A device without a short report refuses the write on most hosts; a host
-  -- that accepts it silently leaves the request unanswered, so it is repeated
-  -- as a long one before giving up.
-  if pcall(send, dev, packet(devnum, feature_index, address, args, false)) then
-    local ok, reply = pcall(dispatch, dev, devnum, feature_index, address, accept, patient)
-    if ok then return reply end
-    if not unanswered(reply) then error(reply, 0) end
-  end
-  dev.long_only = true
-  send(dev, packet(devnum, feature_index, address, args, true))
+  if long then send(dev, packet(devnum, feature_index, address, args, true)) end
   return dispatch(dev, devnum, feature_index, address, accept, patient)
+end
+
+local function long_only_collection(match)
+  return not match.key and match.usage_page == 0xff43 and match.usage == 0x0202
 end
 
 -- HID++ 1.0 receiver register read.  Register 0x2B5 is selected with sub-id
@@ -217,20 +226,10 @@ local hidpp1 = hidpp1_factory({
 })
 local v1_read, v1_write = hidpp1.read, hidpp1.write
 
--- Receiver identity is transport metadata, not a special case of one device
--- PID. Keep the Solaar-compatible HID++ 1.x families here; Bolt and the old
--- EX100 use protocols this plugin does not implement.
-local RECEIVER_FAMILIES = {
-  { name = "Logitech Unifying Receiver", pids = { 0xc52b, 0xc532 } },
-  { name = "Logitech Nano Receiver", pids = { 0xc518, 0xc51a, 0xc51b, 0xc521, 0xc525, 0xc526,
-    0xc52e, 0xc52f, 0xc531, 0xc534, 0xc535, 0xc537 } },
-  { name = "Logitech LIGHTSPEED Receiver", pids = { 0xc539, 0xc53a, 0xc53d, 0xc53f, 0xc541,
-    0xc545, 0xc547, 0xc54d } },
-}
 local RECEIVERS = {}
-for _, family in ipairs(RECEIVER_FAMILIES) do
+for _, family in ipairs(halod.require("lib.receivers")) do
   for _, pid in ipairs(family.pids) do
-    RECEIVERS[pid] = { name = family.name, max_slots = pid == 0xc534 and 2 or 6 }
+    RECEIVERS[pid] = { name = family.name, protocol = family.protocol, max_slots = pid == 0xc534 and 2 or 6 }
   end
 end
 
@@ -279,12 +278,6 @@ local function feature_entry(dev, devnum, fs, entry, features)
 end
 
 local function enumerate_features(dev, devnum)
-  -- A sleeping receiver slot can get ROOT and parts of the walk answered
-  -- from the receiver's cache instead of the device, which would register a
-  -- capability-less device that nothing ever re-initializes. Prove the slot
-  -- is awake before trusting anything it enumerates; a direct device has no
-  -- relay in the path and fails hard on its own.
-  if devnum ~= DIRECT then ping(dev, devnum) end
   local fs = feature_index(dev, devnum, FEATURE_SET)
   -- A receiver answers ROOT for a sleeping slot with a zeroed record, not an
   -- error; accepting it would publish a capability-less device.
@@ -316,9 +309,73 @@ local function feature_version_at_least(dev, code, version)
   return versions ~= nil and versions[code] ~= nil and versions[code] >= version
 end
 
+local function unit_id(info)
+  local a, b, c, d = info:byte(2, 5)
+  if not d then return nil end
+  local id = string.format("%02X%02X%02X%02X", a, b, c, d)
+  return id ~= "00000000" and id ~= "FFFFFFFF" and id or nil
+end
+
+-- Feature tables by unit ID. Receiver children share their root's VM, so a
+-- child that sleeps and wakes is re-initialized against this cache.
+local known_tables = {}
+
+local function cached_walk(dev, devnum)
+  if next(known_tables) == nil then return nil end
+  local index = feature_index(dev, devnum, DEVICE_INFORMATION)
+  if not index then return nil end
+  local info = request(dev, devnum, index, 0x00)
+  local walk = known_tables[unit_id(info) or ""]
+  if not walk or walk.features[DEVICE_INFORMATION] ~= index then return nil end
+  dev.device_info = info
+  return walk
+end
+
+local function discover(dev, devnum)
+  dev.device_info = nil
+  -- A sleeping receiver slot can get ROOT and parts of the walk answered
+  -- from the receiver's cache instead of the device, which would register a
+  -- capability-less device that nothing ever re-initializes. Prove the slot
+  -- is awake before trusting anything it enumerates; a direct device has no
+  -- relay in the path and fails hard on its own.
+  if devnum ~= DIRECT then ping(dev, devnum) end
+  return cached_walk(dev, devnum) or enumerate_features(dev, devnum)
+end
+
+local DEVICE_TYPES = { [0] = "keyboard", [1] = "other", [2] = "keyboard", [3] = "mouse", [4] = "mouse",
+  [5] = "mouse", [6] = "other", [7] = "dongle", [8] = "headset", [9] = "other", [10] = "other",
+  [11] = "other", [12] = "other", [13] = "other", [14] = "speaker", [15] = "other", [16] = "other",
+  [17] = "other", [18] = "other", [19] = "other" }
+
+local function optional_read(dev, devnum, index, func)
+  local ok, reply = pcall(request, dev, devnum, index, func)
+  if ok then return reply end
+  if unreachable(reply) then error(reply, 0) end
+end
+
+local function device_identity(dev, devnum, features)
+  local identity = {}
+  local type_reply = features[DEVICE_NAME] and optional_read(dev, devnum, features[DEVICE_NAME], 0x20)
+  if type_reply then
+    local kind = type_reply:byte(1) or 0
+    identity.device_type = DEVICE_TYPES[kind]
+    if not identity.device_type then unknown_value(dev, "device type", kind) end
+  end
+  local index = features[DEVICE_INFORMATION]
+  local info = index and (dev.device_info or optional_read(dev, devnum, index, 0x00))
+  if info then
+    identity.unit_id = unit_id(info)
+    if feature_version_at_least(dev, DEVICE_INFORMATION, 4) and ((info:byte(15) or 0) & 0x01) ~= 0 then
+      local serial = (optional_read(dev, devnum, index, 0x20) or ""):sub(1, 12):gsub("%z.*", "")
+      identity.serial = #serial > 0 and serial or nil
+    end
+  end
+  return identity
+end
+
 local function read_name(dev, devnum, features)
-  local index = features[DEVICE_FRIENDLY_NAME] or features[DEVICE_NAME]
-  local echoes_offset = features[DEVICE_FRIENDLY_NAME] ~= nil
+  local index = features[DEVICE_NAME] or features[DEVICE_FRIENDLY_NAME]
+  local echoes_offset = features[DEVICE_NAME] == nil
   if not index then return nil end
   local length = request(dev, devnum, index, 0x00):byte(1) or 0
   if length == 0 then return nil end
@@ -755,20 +812,23 @@ local function describe_device(dev)
       max_slots = receiver_capacity(dev) or dev.receiver.max_slots }
     dev.slot_online = {}
     pcall(v1_write, dev, DIRECT, 0x0002, bytes(0x02), true)
-    return { ok = true, model = dev.receiver.name, capabilities = { "pairing" } }
+    return { ok = true, model = dev.receiver.name, device_type = "dongle", capabilities = { "pairing" } }
   end
   local devnum = tonumber(dev.match.key) or dev.match.index or DIRECT
   -- A cold direct device can take longer than one transport window to
   -- answer its first ROOT request.
-  local walk = retry(enumerate_features, dev, devnum)
+  local walk = retry(discover, dev, devnum)
   local features = walk.features
   dev.hidpp = { devnum = devnum, features = features, versions = walk.versions, flags = walk.flags }
   local profile = device_profile(dev)
   dev.profile = profile
   local layout
   local name = read_name(dev, devnum, features) or UNNAMED_DEVICE
+  local identity = device_identity(dev, devnum, features)
+  dev.hidpp.unit_id, dev.hidpp.serial = identity.unit_id, identity.serial
+  if identity.unit_id then known_tables[identity.unit_id] = walk end
 
-  local result = { ok = true, model = name, capabilities = {},
+  local result = { ok = true, model = name, device_type = identity.device_type, capabilities = {},
     controls = { ranges = {}, choices = {}, booleans = {}, actions = {} } }
   local function capability(name) result.capabilities[#result.capabilities + 1] = name end
   -- Declares a range, choice or boolean control with its current value.
@@ -983,6 +1043,10 @@ local function describe_device(dev)
       or #result.controls.booleans > 0 or #result.controls.actions > 0 then
     capability("controls")
   end
+  if dev.direct_link and #result.capabilities == 0 then
+    log("logitech: no supported HID++ 2.0 feature on this node", "trace")
+    return { ok = false, retry = false }
+  end
   return result
 end
 
@@ -1114,17 +1178,26 @@ callbacks = {
       max_slots = dev.receiver.max_slots, slots = slots }
   end,
   initialize = function(dev)
+    local long_only = long_only_collection(dev.match)
+    dev.long_only = long_only or nil
+    dev.direct_link = (not dev.match.key and not dev.match.index and not RECEIVERS[dev.match.pid]) or nil
+    dev.probe_deadline = dev.direct_link and halod.monotonic_ms() + PROBE_BUDGET_MS or nil
+    dev.hidpp_answered = nil
     local ok, result = pcall(describe_device, dev)
+    dev.probe_deadline = nil
     if ok then return result end
     -- A powered-off device stays enumerated through its dongle: a receiver
     -- answers for an absent slot with its own error, an audio dongle with a
     -- device error or a refused write, and Linux may answer ROOT from cache
     -- and fail on a later request.
     local code, receiver = hidpp_error(result)
-    local off = unreachable(result)
-      or (receiver and (code == 0x04 or code == 0x08 or code == 0x09))
-      or (dev.long_only
-        and (code == 0x05 or tostring(result):find("HID write error", 1, true) ~= nil))
+    local refused = tostring(result):find("HID write error", 1, true) ~= nil
+    local off = long_only and (code == 0x05 or refused)
+    if not off and dev.direct_link and not dev.hidpp_answered and (unreachable(result) or receiver or refused) then
+      log("logitech: no HID++ 2.0 answer on this node: " .. tostring(result), "trace")
+      return { ok = false, retry = false }
+    end
+    off = off or unreachable(result) or (receiver and (code == 0x04 or code == 0x08 or code == 0x09))
     if not off then error(result, 0) end
     log("logitech: device is not powered on: " .. tostring(result), "trace")
     return { ok = false }

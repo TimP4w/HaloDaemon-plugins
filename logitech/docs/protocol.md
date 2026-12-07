@@ -56,7 +56,20 @@ On Windows the HID++ interface splits into a short-report collection (usage 1) a
 
 ### Long-only devices
 
-The LIGHTSPEED headsets and speakers expose an interface that declares no short report. `request` sends a ROOT call short first; when the short write is refused or left unanswered, it sets `dev.long_only` and repeats the call long. From then on every request to that device, ROOT included, goes out as a long report.
+The LIGHTSPEED headsets and speakers, and devices paired directly over Bluetooth Low Energy, expose the HID++ interface as the collection usage page `0xFF43` / usage `0x0202`, which declares no short report. `initialize` sets `dev.long_only` when the opened node (`dev.match.usage_page`, `dev.match.usage`) is that collection, and every request to it, ROOT included, goes out as a long report. Any other node starts short; a short write the host refuses sets `dev.long_only` and the request is resent long. A request that goes unanswered never switches the framing: a sleeping receiver child answers neither width.
+
+### Which nodes the plugin drives
+
+`plugin.yaml` lists receivers and a few products by product ID, then four vendor-wide entries for every other Logitech node exposing a HID++ collection: `0xFF00`/`1` (USB, wired and Bluetooth classic), `0xFF43`/`0x0202` (Bluetooth Low Energy, headsets, speakers), `0xFF43`/`0x0602` and `0xFF43`/`0x1A02` (wired gaming keyboards, the MX Creative Keypad). The daemon tries entries in order and the first match wins, so a receiver or listed product never lands on a vendor-wide entry. The vendor-wide entries match one collection per interface: the long-report companion `0xFF00`/`2` and the receiver's DJ collection `0xFF00`/`4` match none of them.
+
+A product found through a vendor-wide entry is identified by the device itself (see [HID++ 2.0](hidpp2.md), device identity). A node that is not a HID++ 2.0 device is declined for good with `{ ok = false, retry = false }` and logged only at trace level; the daemon then leaves that node alone until it is unplugged or the plugin reloads. That happens when a node reached without a receiver:
+
+- leaves every ROOT request unanswered, including a node whose replies come back for another device number (on Linux, `hid-logitech-dj` gives each receiver child its own hidraw node and rewrites the device number to the child's slot, so the child is driven only through its receiver);
+- answers ROOT with a HID++ 1.0 error (a receiver this plugin does not drive);
+- refuses both report widths;
+- answers HID++ 2.0 but has no feature the plugin supports.
+
+A device that answered any HID++ 2.0 request and then fails, and a long-only collection whose writes are refused or whose device reports error `0x05` (a dongle whose headset is off), is rejected with a plain `{ ok = false }` and initialized again on the next scan.
 
 ### Requests and replies
 
@@ -66,8 +79,11 @@ A request waits under two bounds at once:
 
 | Budget | Elapsed time | Empty read windows | Used for |
 | --- | --- | --- | --- |
-| normal | 1 s | 4 in a row | every request |
-| patient | 4 s | 100 in a row | PROFILE_MANAGEMENT (`0x8101`) calls, which wait out flash writes and profile reloads |
+| normal | 1 s | 4 in a row | requests to a receiver and its children |
+| direct | 5 s | 20 in a row | requests to a device reached without a receiver, which may sit behind a Bluetooth link that drops reports |
+| patient | 4 s (5 s direct) | 100 in a row | PROFILE_MANAGEMENT (`0x8101`) calls, which wait out flash writes and profile reloads |
+
+The read window is the transport's `timeout_ms` (250 ms), so the window count bounds a request even when reports keep the clock from running out. `initialize` of a device reached without a receiver also stops after 25 s in total, under the daemon's 30 s device-call limit; a probe cut off that way is rejected with `{ ok = false }` and retried on the next scan. The daemon cannot tell a Bluetooth node from a USB one, so the direct budget covers both.
 
 Neither bound works alone on a receiver: it relays every paired device's notifications onto the same handle, so an active sibling keeps the line busy while a waking device outlasts a short run of empty windows. A request that exhausts its budget fails as unanswered; `retry` makes up to three attempts at an unanswered or asleep request, and a late reply to an earlier attempt satisfies the repeat because it carries the same header. The feature walk repeats each FEATURE_SET entry on its own (up to four attempts, only while unanswered; an error reply is final), so one lost report costs one repeated request instead of a new walk.
 
@@ -84,7 +100,9 @@ Neither bound works alone on a receiver: it relays every paired device's notific
 | Software ID | `0x0A` | Low nibble of a HID++ 2.0 address byte |
 | HID++ 1.0 error sub-ID | `0x8F` | Error raised by the receiver itself |
 | HID++ 2.0 error sub-ID | `0xFF` | Error raised by the device's feature |
-| Request budget | 1 s / 4 empty windows | Normal requests |
+| Request budget | 1 s / 4 empty windows | Receiver and receiver-child requests |
+| Direct budget | 5 s / 20 empty windows | Requests to a device reached without a receiver |
+| Probe budget | 25 s | `initialize` of a device reached without a receiver |
 | Patient budget | 4 s / 100 empty windows | PROFILE_MANAGEMENT requests |
 
 ### CRC-16/CCITT-FALSE

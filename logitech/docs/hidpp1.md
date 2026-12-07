@@ -53,6 +53,10 @@ Registers (`v1/mod.rs`):
 
 All addressed to the receiver itself (`devnum = 0xFF`).
 
+### Receiver families
+
+[`lib/receivers.lua`](../lib/receivers.lua) lists the receivers by USB product ID, each with its family name and the receiver protocol it speaks. Every listed family uses the Unifying register protocol described here: Unifying (`C52B`, `C532`), Nano (`C518`, `C51A`, `C51B`, `C521`, `C525`, `C526`, `C52E`, `C52F`, `C531`, `C534`, `C535`, `C537`, and `C53E`, the Spotlight presenter's receiver) and LIGHTSPEED (`C539`, `C53A`, `C53D`, `C53F`, `C541`, `C545`, `C547`, `C54D`). The C534 Nano receiver pairs two devices, the others six. Each listed product ID has a receiver entry in `plugin.yaml` ahead of the vendor-wide entries. A receiver that is not listed answers the HID++ 2.0 ROOT probe of a vendor-wide entry with a HID++ 1.0 error and is declined (see [protocol.md](protocol.md)).
+
 ### Receiver initialization
 
 1. Read the notification flags; write them back with wireless and software-present added, unless both are already set. The receiver sends `0x41` announcements only while the wireless flag is on.

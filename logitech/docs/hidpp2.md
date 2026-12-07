@@ -30,7 +30,7 @@ Every 2.0 function byte is `function | software_id`, where the function occupies
 
 In the tables below, outgoing byte templates are the full report as `build_packet` emits it: `dd` = device number, `fi` = feature index (resolved via ROOT), `··` = zero padding. So a function shown as `0x30` is sent with byte 3 = `0x3A`.
 
-**Short vs long selection.** A request is **short** (`0x10`, 7 bytes) only when *both* the feature index is `0` and the payload is ≤ 3 bytes; in practice only ROOT calls. Every other feature has a non-zero index and always uses **long** (`0x11`, 20 bytes). Force-long devices (LIGHTSPEED headsets) route ROOT onto long too; see [protocol.md](protocol.md).
+**Short vs long selection.** A request is **short** (`0x10`, 7 bytes) only when *both* the feature index is `0` and the payload is ≤ 3 bytes; in practice only ROOT calls. Every other feature has a non-zero index and always uses **long** (`0x11`, 20 bytes). A long-only collection (usage page `0xFF43` / usage `0x0202`) routes ROOT onto long too; see [protocol.md](protocol.md).
 
 ---
 
@@ -61,21 +61,19 @@ A receiver answers for a sleeping slot with a zeroed record rather than an error
 
 ### Feature codes (`v2/mod.rs`)
 
-ROOT `0x0000`, FEATURE_SET `0x0001`, FIRMWARE_VERSION `0x0003`, DEVICE_NAME `0x0005`, DEVICE_FRIENDLY_NAME `0x0007`, BATTERY_VOLTAGE `0x1001`, UNIFIED_BATTERY `0x1004`, WIRELESS_DEVICE_STATUS `0x1D4B`, ADC_MEASUREMENT `0x1F20`, HIRES_WHEEL `0x2121`, ADJUSTABLE_DPI `0x2201`, K375S_FN_INVERSION `0x40A3`, HOSTS_INFO `0x1815`, KEYBOARD_LAYOUT_2 `0x4540`, REPROG_CONTROLS_V4 `0x1b04`, BRIGHTNESS_CONTROL `0x8040`, REPORT_RATE `0x8060`, EXT_REPORT_RATE `0x8061`, RGB_EFFECTS `0x8071`, PER_KEY_LIGHTING_V2 `0x8081`, GKEY `0x8010`, ONBOARD_PROFILES `0x8100`, MOUSE_BUTTON_SPY `0x8110`, SIDETONE `0x8300`, EQUALIZER `0x8310`. PROFILE_MANAGEMENT `0x8101`, FULL_KEY_CUSTOMIZATION `0x1b05`, CONTROL_LIST `0x1b10`. Declared but unused: `0x2202`, `0x1bc0`.
+ROOT `0x0000`, FEATURE_SET `0x0001`, DEVICE_INFORMATION `0x0003`, DEVICE_NAME `0x0005`, DEVICE_FRIENDLY_NAME `0x0007`, BATTERY_VOLTAGE `0x1001`, UNIFIED_BATTERY `0x1004`, WIRELESS_DEVICE_STATUS `0x1D4B`, ADC_MEASUREMENT `0x1F20`, HIRES_WHEEL `0x2121`, ADJUSTABLE_DPI `0x2201`, K375S_FN_INVERSION `0x40A3`, HOSTS_INFO `0x1815`, KEYBOARD_LAYOUT_2 `0x4540`, REPROG_CONTROLS_V4 `0x1b04`, BRIGHTNESS_CONTROL `0x8040`, REPORT_RATE `0x8060`, EXT_REPORT_RATE `0x8061`, RGB_EFFECTS `0x8071`, PER_KEY_LIGHTING_V2 `0x8081`, GKEY `0x8010`, ONBOARD_PROFILES `0x8100`, MOUSE_BUTTON_SPY `0x8110`, SIDETONE `0x8300`, EQUALIZER `0x8310`. PROFILE_MANAGEMENT `0x8101`, FULL_KEY_CUSTOMIZATION `0x1b05`, CONTROL_LIST `0x1b10`. Declared but unused: `0x2202`, `0x1bc0`.
 
-### FIRMWARE_VERSION (`0x0003`) - `v2/firmware.rs`
+### DEVICE_INFORMATION (`0x0003`)
 
-Informational only. func `0x00` getCount returns the firmware-entity count in `reply[0]`; func `0x10` getFwInfo(`[entity]`) returns one entity. `parse_fw_entity` decodes the getFwInfo reply (Solaar `struct.unpack('!3sBBH', fw_info[1:8])`):
+| Function | Bytes sent | Params | Notes |
+|----------|-----------|--------|-------|
+| getDeviceInfo (`0x00`) | `11 dd fi 01 ··` | none | reply byte 0 entity count; 1–4 unit ID; 6 transports (bit 3 USB, 2 eQuad, 1 BTLE, 0 Bluetooth); 7–12 model IDs; 13 extended model ID (v2+); 14 capabilities, bit 0 = serial number available (v4+) |
+| getFwInfo (`0x10`) | `11 dd fi 11 <entity> ··` | entity | reply byte 0 type; 1–3 ASCII prefix; 4–5 version; 6–7 build; 8 bit 0 active (not read) |
+| getSerialNumber (`0x20`) | `11 dd fi 21 ··` | none | reply bytes 0–11 = serial, ASCII; read only on version 4 and later with capability bit 0 set |
 
-| byte | field |
-|------|-------|
-| 0 | low nibble = fw type (`0` = main/application) |
-| 1–3 | ASCII prefix (3 chars) |
-| 4 | major |
-| 5 | minor |
-| 6–7 | build (BE u16) |
+The plugin keeps the unit ID (8 hex digits; all-zero and all-`FF` mean unset) in `dev.hidpp.unit_id` and the serial in `dev.hidpp.serial`.
 
-`read_firmware_version` loops entities and returns the **main** (`kind == 0`) entity's version string, formatted `"{prefix}{major:02X}.{minor:02X}.B{build:04X}"` (e.g. `MPM19.02.B0016`). Surfaced in the GUI Info tab via `debug_info_extra`.
+**Feature-table cache.** Each walked table is kept under the device's unit ID for the life of the Lua VM. Receiver children share their receiver's VM, so a child that sleeps and wakes is initialized against the cache: after the wake ping, one ROOT lookup of `0x0003` and one getDeviceInfo; when the unit ID is known and `0x0003` sits at the same index, the stored table is used and FEATURE_SET is not walked. A different unit ID, or no `0x0003`, walks the table as usual. A device reached without a receiver gets a new VM each time it is opened, so its table is walked on every open.
 
 ### WIRELESS_DEVICE_STATUS (`0x1D4B`) - `v2/mod.rs`
 
@@ -83,7 +81,17 @@ Read-only V0 feature with **no getter**; the only payload is the device-initiate
 
 ### DEVICE_NAME (`0x0005`) / DEVICE_FRIENDLY_NAME (`0x0007`)
 
-`Hidpp20::device_name` reads func `0x00` (name length) then func `0x10` + offset for up to 16 chars per chunk until the length is reached. `device_friendly_name` (`0x0007`) uses the same length-then-chunk shape for newer devices (MX Keys, Craft, …) but the chunk reply **echoes the offset in byte 0**, so it copies from `reply[1..]`. `init_name` prefers `0x0007` when present and falls back to `0x0005`.
+`read_name` reads func `0x00` (name length) then func `0x10` + offset for up to 16 chars per chunk until the length is reached. DEVICE_FRIENDLY_NAME (`0x0007`) uses the same length-then-chunk shape, but its chunk reply **echoes the offset in byte 0**, so it copies from `reply[1..]`. The marketing name from `0x0005` is the device's model name whenever the device has it; `0x0007` names only a device without `0x0005`. The name the operating system gives the node (Windows calls a Bluetooth mouse "Mouse") is never used.
+
+**Device type.** `0x0005` func `0x20` getDeviceType returns the type in byte 0, returned from `initialize` as `device_type`:
+
+| Value | Type | Value | Type |
+|-------|------|-------|------|
+| 0 keyboard, 2 numpad | `keyboard` | 7 receiver | `dongle` |
+| 3 mouse, 4 trackpad, 5 trackball | `mouse` | 8 headset | `headset` |
+| 1 remote, 6 presenter, 9–13, 15–19 | `other` | 14 speaker | `speaker` |
+
+Any other value is logged once and no type is returned, so the manifest type stays. A device without `0x0005` keeps the manifest type; a receiver initializes as `dongle`.
 
 ---
 
@@ -263,7 +271,7 @@ Keyboard backlight level + optional on/off. `parse_brightness_info` decodes getI
 
 ### Long-only devices
 
-LIGHTSPEED headsets and the G560 speaker expose a vendor collection (usage page `0xFF43`) with no short report. Every request there, ROOT included, is sent as a long report. The plugin keeps no list of such devices: a device is switched to long reports the first time a short write is refused by the host, or the first time a short request goes unanswered, and the request is resent as a long one.
+LIGHTSPEED headsets and the G560 speaker expose a vendor collection (usage page `0xFF43`, usage `0x0202`) with no short report. Every request there, ROOT included, is sent as a long report. The plugin keeps no list of such devices: the opened collection decides, and a short write the host refuses switches any other node to long reports (see [protocol.md](protocol.md)).
 
 ### BASS_TONE (`0x8305`)
 
