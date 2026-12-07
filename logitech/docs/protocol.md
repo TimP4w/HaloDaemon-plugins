@@ -13,7 +13,7 @@ Two distinct generations coexist over one shared wire frame:
 - **[HID++ 1.0](hidpp1.md)**: register-based, read/write a 9-bit register address. Used by the Unifying, Lightspeed and [Bolt](bolt.md) receivers for pairing, device lists, and connect/disconnect notifications, and by older paired devices.
 - **[HID++ 2.0](hidpp2.md)**: feature-enumerated, a device exposes a table of *features* (16-bit codes) whose runtime *indices* are discovered via the ROOT feature before any call. Used by modern mice, keyboards and headsets.
 
-The generation-specific register and feature tables live in their own pages above. [`lib/hidpp2.lua`](../lib/hidpp2.lua) holds the framing, the request path and the HID++ 2.0 features; [`lib/hidpp1.lua`](../lib/hidpp1.lua) holds the receiver register access; [`lib/bolt.lua`](../lib/bolt.lua) holds the Bolt receiver; [`main.lua`](../main.lua) joins the two.
+The generation-specific register and feature tables live in their own pages above. [`lib/hidpp2.lua`](../lib/hidpp2.lua) holds the framing, the request path and the HID++ 2.0 features, with feature codecs in [`lib/hidpp2/`](../lib/hidpp2); [`lib/hidpp1.lua`](../lib/hidpp1.lua) holds the receiver register access; [`lib/bolt.lua`](../lib/bolt.lua) holds the Bolt receiver; [`main.lua`](../main.lua) joins the two.
 
 ---
 
@@ -140,16 +140,24 @@ Reports that no request claims reach `event_source`, which routes them before `e
 - **Any other software ID** is another HID++ application's traffic (software ID 1 is the kernel's `hid-logitech-hidpp`). It reaches `event`, where it only triggers the setting re-read below; nothing else handles it. Device notifications carry software ID 0.
 - **Device numbers `1..=6`** go to the receiver child in that slot; everything else goes to the device that read it.
 
-**Setting changes.** A setting the device can change on its own (a key combination, another host, another application) is re-read when the device announces it, and `event` returns `state_changed`. The broadcast path only reads; it never writes a setting back. The table `SETTING_BROADCASTS` in [`lib/hidpp2.lua`](../lib/hidpp2.lua) lists each feature with the reports that announce a change and the read that follows:
+**Setting changes.** A setting the device can change on its own (a key combination, another host, another application) is re-read when the device announces it, and `event` returns `state_changed`. The broadcast path only reads; it never writes a setting back. The table `SETTING_BROADCASTS` in [`lib/hidpp2.lua`](../lib/hidpp2.lua) lists each feature with the reports that announce a change and the read that follows; the setting modules in [`lib/hidpp2/`](../lib/hidpp2) add their own entries to it:
 
 | Feature | Announcement (software ID 0) | Re-read |
 | --- | --- | --- |
-| K375S_FN_INVERSION (`0x40A3`) | any long report | getGlobalFnInversion for host `0xFF` |
+| BATTERY_STATUS (`0x1000`) | function `0x00` | getBatteryLevelStatus |
+| BACKLIGHT2 (`0x1982`) | function `0x00` | getBacklightConfig and getBacklightInfo |
+| EXTENDED_ADJUSTABLE_DPI (`0x2202`) | function `0x00` | getSensorDpiParameters for sensor 0 |
+| FN_INVERSION_WITH_DEFAULT_STATE (`0x40A2`) | function `0x10` | getGlobalFnInversion |
+| FN_INVERSION_MULTI_HOST (`0x40A3`) | any long report | getGlobalFnInversion for host `0xFF` |
+| LOCK_KEY_STATE (`0x4220`) | any report | getLockState |
+| DISABLE_KEYS (`0x4521`) | function `0x20` | getDisabledKeys |
+| DUAL_PLATFORM (`0x4530`) | function `0x00` | getPlatform |
+| MULTI_PLATFORM (`0x4531`) | any report | getFeatureInfos |
 | EXT_REPORT_RATE (`0x8061`) | function `0x00` | getReportRate for the device's connection type |
 
-A report on one of these features from another software ID is a reply to another application, which may have changed the setting, so any function triggers the same re-read. The re-read report rate reaches the host through `read_status`, which returns the selected `report_rate` choice.
+A report on one of these features from another software ID is a reply to another application, which may have changed the setting, so any function triggers the same re-read. Re-read ranges and choices reach the host through `read_status`, which returns the cached values without a request; booleans reach it through `get_booleans`.
 
-**Unknown values.** A wire value the plugin cannot decode (a battery status or flag, a coarse battery level, a keyboard country, a paired device kind, an LED zone location, a report rate outside the advertised list) falls back to its neutral value and is logged once per device and value.
+**Unknown values.** A wire value the plugin cannot decode (a battery status or flag, a coarse battery level, a keyboard country, a paired device kind, an LED zone location, a report rate outside the advertised list, a setting's mode, status or state byte outside its table) falls back to its neutral value and is logged once per device and value.
 
 See [HID++ 1.0](hidpp1.md) for the receiver notifications.
 

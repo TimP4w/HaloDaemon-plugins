@@ -42,9 +42,9 @@ local SIDETONE = 0x8300
 local EQUALIZER = 0x8310
 local BASS_TONE = 0x8305
 local HIRES_WHEEL = 0x2121
-local K375S_FN_INVERSION = 0x40a3
-local HOSTS_INFO = 0x1815
 local BRIGHTNESS_CONTROL = 0x8040
+local BATTERY_STATUS = 0x1000
+local EXTENDED_DPI = 0x2202
 
 local function bytes(...) return string.char(...) end
 
@@ -465,6 +465,8 @@ local function voltage_percent(mv)
 end
 
 local UNIFIED_LEVELS = { [8] = 100, [4] = 50, [2] = 20, [1] = 5 }
+local LEGACY_STATUS = { [0] = "discharging", [1] = "charging", [2] = "charging", [3] = "full",
+  [4] = "charging", [5] = "unknown", [6] = "unknown", [7] = "unknown" }
 local UNIFIED_STATUS = { [0] = "discharging", [1] = "charging", [2] = "charging", [3] = "full",
   [4] = "charging", [5] = "unknown", [6] = "unknown", [7] = "unknown" }
 local ADC_STATUS = { [0x01] = "discharging", [0x03] = "charging", [0x07] = "full" }
@@ -521,6 +523,16 @@ local function battery_reading(dev)
       if not UNIFIED_STATUS[status] then unknown_value(dev, "battery status", status) end
       return math.min(level, 100), UNIFIED_STATUS[status] or "unknown"
     end
+  end
+  index = features[BATTERY_STATUS]
+  if index then
+    local reply = request(dev, devnum, index, 0x00)
+    local level, status = reply:byte(1) or 0, reply:byte(3) or 0
+    if not LEGACY_STATUS[status] then unknown_value(dev, "battery status", status) end
+    status = LEGACY_STATUS[status] or "unknown"
+    if status == "full" then return 100, status end
+    if status ~= "discharging" and level == 0 then return nil end
+    return math.min(level, 100), status
   end
   index = features[ADC_MEASUREMENT] or features[BATTERY_VOLTAGE]
   if not index then return nil end
@@ -590,6 +602,47 @@ local function send_feature_packets(dev, packets)
   else
     dev.transport:write_many(packets)
   end
+end
+
+local function notify(dev, code, func, args)
+  local state = assert(dev.hidpp, "HID++ not initialized")
+  local index = assert(state.features[code], "HID++ feature unavailable")
+  send(dev, packet(state.devnum, index, func | SW_ID, args, true))
+end
+
+local function confirm(what, requested, before, after)
+  if after == requested then return end
+  if type(requested) == "boolean" or after == before then error("the device kept the old " .. what, 0) end
+end
+
+local settings_api = {
+  bytes = bytes, feature = feature, notify = notify, confirm = confirm, unknown_value = unknown_value,
+  unreachable = unreachable, version_at_least = feature_version_at_least,
+}
+local pointer = halod.require("lib.hidpp2.pointer")(settings_api)
+local SETTINGS = {}
+for _, module in ipairs({ halod.require("lib.hidpp2.wheel")(settings_api), pointer,
+    halod.require("lib.hidpp2.hosts")(settings_api), halod.require("lib.hidpp2.keyboard")(settings_api),
+    halod.require("lib.hidpp2.haptics")(settings_api) }) do
+  for _, setting in ipairs(module.settings) do SETTINGS[#SETTINGS + 1] = setting end
+end
+
+local function probe_settings(dev, declare)
+  dev.setting_handlers = {}
+  local function handle(key, fn) dev.setting_handlers[key] = fn end
+  for _, setting in ipairs(SETTINGS) do
+    if setting.probe then
+      local ok, err = pcall(setting.probe, dev, declare, handle)
+      if not ok then
+        if unreachable(err) then error(err, 0) end
+        log("logitech: setting probe failed: " .. tostring(err), "debug")
+      end
+    end
+  end
+end
+
+local function setting_handler(dev, key)
+  return dev.setting_handlers and dev.setting_handlers[key]
 end
 
 local pm = halod.require("lib.hidpp2.profile_mgmt")({
@@ -834,6 +887,7 @@ local function signature_params(params, defaults)
 end
 
 local function set_sensor_dpi(dev, dpi)
+  if dev.extended_dpi then return pointer.extended_dpi.set(dev, dpi) end
   local index = dev.hidpp and dev.hidpp.features[ADJUSTABLE_DPI]
   if not index then error("ADJUSTABLE_DPI unavailable") end
   retry(request, dev, dev.hidpp.devnum, index, 0x30, bytes(0, (dpi >> 8) & 0xff, dpi & 0xff))
@@ -950,12 +1004,21 @@ local function describe_device(dev)
     local state = pm.refresh(dev)
     if next(state.profiles) then capability("onboard_profiles") end
   end
-  local available = has(features, ADJUSTABLE_DPI) and dpi_list(dev, features[ADJUSTABLE_DPI]) or {}
+  local available, extended_dpi = {}, nil
+  if has(features, ADJUSTABLE_DPI) then
+    available = dpi_list(dev, features[ADJUSTABLE_DPI])
+  elseif has(features, EXTENDED_DPI) then
+    available, extended_dpi = pointer.extended_dpi.read(dev)
+    available = available or {}
+  end
   if #available > 0 then
-    local current = request(dev, devnum, features[ADJUSTABLE_DPI], 0x20)
-    local dpi = #current >= 3 and ((current:byte(2) << 8) | current:byte(3))
-        or (#current >= 2 and ((current:byte(1) << 8) | current:byte(2))) or 0
-    if dpi == 0 and #current >= 5 then dpi = (current:byte(4) << 8) | current:byte(5) end
+    local dpi = extended_dpi
+    if not dpi then
+      local current = request(dev, devnum, features[ADJUSTABLE_DPI], 0x20)
+      dpi = #current >= 3 and ((current:byte(2) << 8) | current:byte(3))
+          or (#current >= 2 and ((current:byte(1) << 8) | current:byte(2))) or 0
+      if dpi == 0 and #current >= 5 then dpi = (current:byte(4) << 8) | current:byte(5) end
+    end
     local profile_steps = dev.onboard and dev.onboard.profile_steps or {}
     dev.software_dpi_steps = { table.unpack(#profile_steps > 0 and profile_steps or available) }
     dev.available_dpis, dev.current_dpi = available, dpi
@@ -1068,9 +1131,8 @@ local function describe_device(dev)
   if has(features, EQUALIZER) then equalizer_read(dev); capability("equalizer") end
   if has(features, BASS_TONE) then
     local level = feature(dev, BASS_TONE, 0x00):byte(1) or 0
-    local key = profile.bass_key or "bass_tone"
-    dev.bass_key = key
-    declare("ranges", { key = key, label = profile.bass_label or "Bass", min = 0, max = 100, step = 1,
+    dev.bass_tone = true
+    declare("ranges", { key = "bass_tone", label = profile.bass_label or "Bass", min = 0, max = 100, step = 1,
       default = level, category = "Audio" }, level)
   end
   -- Only the audio products' vendor collection lacks a short report, so the
@@ -1095,12 +1157,6 @@ local function describe_device(dev)
     declare("booleans", { key = "hires_resolution", label = "Scroll Wheel Resolution", category = "Scroll Wheel" })
     declare("booleans", { key = "hires_diversion", label = "Scroll Wheel Diversion", category = "Scroll Wheel" })
   end
-  if has(features, K375S_FN_INVERSION) then
-    local current = feature(dev, K375S_FN_INVERSION, 0x00, bytes(0xff))
-    dev.fn_inversion = { value = (current:byte(2) or 0) ~= 0, writeable = true }
-    declare("booleans", { key = "fn_inversion", label = "Swap Fx Function", category = "Keyboard",
-      read_only = not dev.fn_inversion.writeable })
-  end
   if has(features, BRIGHTNESS_CONTROL) then
     local info = feature(dev, BRIGHTNESS_CONTROL, 0x00)
     local max = #info >= 2 and ((info:byte(1) << 8) | info:byte(2)) or 100
@@ -1116,7 +1172,9 @@ local function describe_device(dev)
       declare("booleans", { key = "brightness_on", label = "Keyboard Brightness", category = "Keyboard" })
     end
   end
-  if has(features, UNIFIED_BATTERY) or has(features, ADC_MEASUREMENT) or has(features, BATTERY_VOLTAGE) then
+  probe_settings(dev, declare)
+  if has(features, UNIFIED_BATTERY) or has(features, BATTERY_STATUS) or has(features, ADC_MEASUREMENT)
+      or has(features, BATTERY_VOLTAGE) then
     capability("battery")
   end
   if dev.match.key or has(features, WIRELESS_DEVICE_STATUS) then
@@ -1168,11 +1226,11 @@ local function request_rescan(dev)
 end
 
 local SETTING_BROADCASTS = {
-  [K375S_FN_INVERSION] = {
-    announced = function(report) return report:byte(1) == LONG end,
+  [BATTERY_STATUS] = {
+    announced = function(report) return (report:byte(4) >> 4) == 0 end,
     reread = function(dev)
-      if not dev.fn_inversion then return false end
-      dev.fn_inversion.value = (feature(dev, K375S_FN_INVERSION, 0x00, bytes(0xff)):byte(2) or 0) ~= 0
+      if dev.hidpp.features[UNIFIED_BATTERY] then return false end
+      battery_reading(dev)
       return true
     end,
   },
@@ -1186,6 +1244,10 @@ local SETTING_BROADCASTS = {
     end,
   },
 }
+
+for _, setting in ipairs(SETTINGS) do
+  for code, broadcast in pairs(setting.broadcasts or {}) do SETTING_BROADCASTS[code] = broadcast end
+end
 
 local function setting_changed(dev, report)
   local state = dev.hidpp
@@ -1436,8 +1498,14 @@ callbacks = {
       mode_control = dev.onboard and "host_mode" or nil, current = current }
   end,
   read_status = function(dev)
-    if not dev.report_rates then return {} end
-    return { choices = { report_rate = selected_report_rate(dev, dev.report_rates) } }
+    local status = { ranges = {}, choices = {} }
+    if dev.report_rates then status.choices.report_rate = selected_report_rate(dev, dev.report_rates) end
+    for _, setting in ipairs(SETTINGS) do
+      if setting.status then setting.status(dev, status) end
+    end
+    if next(status.ranges) == nil then status.ranges = nil end
+    if next(status.choices) == nil then status.choices = nil end
+    return status
   end,
   key_remap_host_mode = function(dev)
     return not dev.onboard or dev.onboard.mode == 2
@@ -1538,10 +1606,12 @@ callbacks = {
     remap.set_layer(dev, active)
   end,
   set_range = function(dev, key, value)
+    local handler = setting_handler(dev, key)
+    if handler then return handler(dev, value) end
     if key == "power_off_timer" then
       if not dev.power_off_timer then error("power-off timer unavailable") end
       feature(dev, ADC_MEASUREMENT, 0x20, bytes(math.max(1, math.min(60, math.floor(value)))))
-    elseif dev.bass_key and key == dev.bass_key then
+    elseif key == "bass_tone" and dev.bass_tone then
       feature(dev, BASS_TONE, 0x10, bytes(math.max(0, math.min(100, math.floor(value + 0.5)))))
     elseif key == "sidetone" then
       feature(dev, SIDETONE, 0x10, bytes(math.max(0, math.min(100, value))))
@@ -1562,6 +1632,8 @@ callbacks = {
     end
   end,
   set_boolean = function(dev, key, value)
+    local handler = setting_handler(dev, key)
+    if handler then return handler(dev, value) end
     if key == "host_mode" and dev.lighting and profile_managed(dev) then
       local last = dev.lighting.last_state
       if not value then lighting.release_rgb_control(dev)
@@ -1580,12 +1652,6 @@ callbacks = {
       local mode = value and (current | mask) or (current & (~mask))
       feature(dev, HIRES_WHEEL, 0x20, bytes(mode, 0))
       dev.hires.mode = mode
-    elseif key == "fn_inversion" then
-      if not dev.fn_inversion or not dev.fn_inversion.writeable then error("Fn inversion is read-only") end
-      local host = dev.hidpp.features[HOSTS_INFO] and feature(dev, HOSTS_INFO, 0x00):byte(4) or 0xff
-      local echo = feature(dev, K375S_FN_INVERSION, 0x10, bytes(host, value and 1 or 0))
-      if ((echo:byte(2) or 0) ~= 0) ~= value then error("the keyboard did not apply the Fn inversion change") end
-      dev.fn_inversion.value = value
     elseif key == "brightness_on" then
       if not dev.brightness or not dev.brightness.has_on_off then error("brightness on/off unavailable") end
       feature(dev, BRIGHTNESS_CONTROL, 0x40, bytes(value and 1 or 0))
@@ -1608,17 +1674,18 @@ callbacks = {
       out[#out + 1] = { key = "hires_resolution", value = (current & 0x02) ~= 0 }
       out[#out + 1] = { key = "hires_diversion", value = (current & 0x01) ~= 0 }
     end
-    if dev.fn_inversion then
-      dev.fn_inversion.value = (feature(dev, K375S_FN_INVERSION, 0x00, bytes(0xff)):byte(2) or 0) ~= 0
-      out[#out + 1] = { key = "fn_inversion", value = dev.fn_inversion.value }
-    end
     if dev.brightness and dev.brightness.has_on_off then
       dev.brightness.on = ((feature(dev, BRIGHTNESS_CONTROL, 0x30):byte(1) or 0) & 1) ~= 0
       out[#out + 1] = { key = "brightness_on", value = dev.brightness.on }
     end
+    for _, setting in ipairs(SETTINGS) do
+      if setting.booleans then setting.booleans(dev, out) end
+    end
     return out
   end,
   set_choice = function(dev, key, selected)
+    local handler = setting_handler(dev, key)
+    if handler then return handler(dev, selected) end
     if key ~= "report_rate" then error("unknown choice control: " .. key) end
     local rates = assert(dev.report_rates, "REPORT_RATE unavailable")
     local option = assert(rates.options[selected + 1], "report-rate selection out of range")

@@ -2,7 +2,7 @@
 
 The modern, **feature-enumerated** half of [HID++](protocol.md). A device exposes a table of *features* identified by 16-bit codes; each present feature is assigned a runtime *index* discovered through the ROOT feature (`0x0000`) before any call. Used by current mice, keyboards and headsets.
 
-Code: [`lib/hidpp2.lua`](../lib/hidpp2.lua) holds the feature table and the battery, audio, report-rate, DPI and keyboard codecs; lighting, onboard profiles, profile management and key remapping live in [`lib/hidpp2/`](../lib/hidpp2). See [protocol.md](protocol.md) for the shared frame format.
+Code: [`lib/hidpp2.lua`](../lib/hidpp2.lua) holds the feature table and the battery, audio, report-rate, DPI and keyboard codecs; lighting, onboard profiles, profile management, key remapping and the settings of [section 4](#4-settings---v2settings) that name a module live in [`lib/hidpp2/`](../lib/hidpp2). See [protocol.md](protocol.md) for the shared frame format.
 
 **Credits:** Solaar (GPL-2.0-or-later): `hidpp20.py`, `settings_templates.py`, `settings_validator.py` by Daniel Pavel and contributors.
 
@@ -109,6 +109,16 @@ Any other value is logged once and no type is returned, so the manifest type sta
 
 Status `0` is published as discharging, `1`, `2` and `4` as charging, `3` as full, `5`–`7` as unknown; a status above `7`, or a zero percent with a coarse level other than `1`/`2`/`4`/`8`, is logged once.
 
+### BATTERY_STATUS (`0x1000`) - discharge level
+
+Read only when UNIFIED_BATTERY is absent.
+
+| Function | Bytes sent | Params | Notes |
+|----------|-----------|--------|-------|
+| getBatteryLevelStatus (`0x00`) | `11 dd fi 01 ··` | none | reply `[level, next level, status]`; status `0` discharging, `1` recharging, `2` almost full, `3` full, `4` slow recharge, `5` invalid battery, `6` thermal error, `7` other |
+
+Status `0` is published as discharging with the level, `1`, `2` and `4` as charging, `3` as full at 100 %, `5`–`7` as unknown; a status above `7` is logged once. A level of `0` outside discharging is no reading. A function `0x00` report with software ID 0 announces a change and is re-read.
+
 ### ADC_MEASUREMENT (`0x1F20`) / BATTERY_VOLTAGE (`0x1001`) - cell voltage
 
 LIGHTSPEED headsets report a **cell voltage**, not a percentage (the PRO X `0x0ABA` advertises only ADC_MEASUREMENT).
@@ -171,6 +181,22 @@ A function `0x00` report with software ID 0 announces a rate change on the devic
 **DPI byte order** depends on where the value lives: on the wire (`encode_set_dpi`) it is **big-endian** (`1600 = 0x0640 → 06 40`); in a profile flash sector it is **little-endian** (`40 06`). A zero current DPI uses the default DPI in reply bytes 3–4 (zero-based), as in Solaar.
 
 **DPI list** (`dpi_list`). `getSensorDpiList` returns BE-u16 entries ending at `0x0000`, or at the end of the reply when seven entries fill it. A u16 whose top 3 bits are all set (`value >> 13 == 0b111`) is a **range marker**: low 13 bits = step, the *next* u16 = the range end; the range expands from the previous value adding `step` while below the end, and the end itself is always included even off the step grid. E.g. `400`, marker `0xE064` (step 100), end `0x0672` → 500 … 1600, then 1650. The list is sorted and deduplicated. A reply that echoes another sensor, a marker with step 0 or without a previous value, or an end below its start yields no list, and the device gets no DPI control.
+
+### EXTENDED_ADJUSTABLE_DPI (`0x2202`) - `lib/hidpp2/pointer.lua`
+
+Drives the `dpi` capability when ADJUSTABLE_DPI is absent. Every request addresses sensor 0, and every reply echoes the sensor in byte 0; a reply for another sensor fails the read.
+
+| Function | Bytes sent | Params | Notes |
+|----------|-----------|--------|-------|
+| getSensorCount (`0x00`) | `11 dd fi 01 ··` | none | reply byte 0 = sensor count; `0` publishes no DPI |
+| getSensorCapabilities (`0x10`) | `11 dd fi 11 00 ··` | `[sensor]` | reply `[sensor, level count, caps]`; caps bit 0 = separate Y axis, bit 1 = lift-off distance |
+| getSensorDpiRanges (`0x20`) | `11 dd fi 21 00 00 <page> ··` | `[sensor, direction 0 = X, page]` | reply `[sensor, direction, page]` then 13 bytes of the list; pages 0–15 are read until the list ends |
+| getSensorDpiParameters (`0x50`) | `11 dd fi 51 00 ··` | `[sensor]` | reply `[sensor, X_be, default X_be, Y_be, default Y_be, lift-off]` |
+| setSensorDpiParameters (`0x60`) | `11 dd fi 61 00 <X_be> <Y_be> <lod> ··` | `[sensor, X, Y, lift-off]` | reply echoes the sensor |
+
+The pages join into one byte stream of BE-u16 words ending at `0x0000`; a word may span two pages. A word of `0xE000` or more is a range marker whose low 13 bits are the step: the values run from the previous word, by the step, to the next word, which is always included. A marker with step 0, without a previous word or with an end below its start yields no list. The X list is the `dpi` capability's list, and the current DPI is the X parameter.
+
+The write has no "leave unchanged" value, so it reads the parameters first: Y is the new DPI when the sensor has a separate Y axis and `0` otherwise, and the lift-off distance is written back as read when the sensor has one and `0` otherwise. The parameters are read back after the write; a DPI the sensor did not take is written once more, and a sensor that still reports another DPI fails the write. A function `0x00` report with software ID 0 announces new parameters; the plugin re-reads them and publishes the X DPI.
 
 ### ONBOARD_PROFILES (`0x8100`) - `settings/onboard.rs`
 
@@ -240,22 +266,34 @@ Scroll-wheel resolution/direction/diversion + ratchet switch. `read_hires_wheel`
 
 Feature presence over-declares: a keyboard may advertise `0x2121` with no physical wheel. `read_hires_wheel` requires all three reads to succeed with ≥2 bytes, so a device that errors on getRatchet decodes to `None` and exposes no wheel controls.
 
-### K375S_FN_INVERSION (`0x40A3`) - `v2/mod.rs`
+### Fn inversion (`0x40A3`, `0x40A2`, `0x40A0`) - `lib/hidpp2/keyboard.lua`
 
-F-row inversion (media keys vs F1–F12). Both functions carry a host index; `0xFF` means the current host.
+F-row inversion (media keys vs F1–F12), the boolean `fn_inversion`. Inversion on means a bare F-key does the media function. The first present of `0x40A3`, `0x40A2` and `0x40A0` is used. The state is re-read on every `get_booleans`.
 
-| Function | Bytes sent | Params | Notes |
-|----------|-----------|--------|-------|
-| getGlobalFnInversion (`0x00`) | `11 dd fi 01 FF ··` | `[host]` | reply `[host, inverted, default, caps]`; byte 1 ≠ 0 = inverted |
-| setGlobalFnInversion (`0x10`) | `11 dd fi 11 <host> <0/1> ··` | `[host, state]` | reply echoes `[host, state, default, caps]` |
+| Feature | Function | Bytes sent | Params | Notes |
+|---------|----------|-----------|--------|-------|
+| FN_INVERSION_MULTI_HOST (`0x40A3`) | getGlobalFnInversion (`0x00`) | `11 dd fi 01 FF ··` | `[host]` | reply `[host, inverted, default, caps]`; byte 1 ≠ 0 = inverted |
+| `0x40A3` | setGlobalFnInversion (`0x10`) | `11 dd fi 11 <host> <0/1> ··` | `[host, state]` | reply echoes `[host, state, default, caps]` |
+| FN_INVERSION_WITH_DEFAULT_STATE (`0x40A2`) | getGlobalFnInversion (`0x00`) | `11 dd fi 01 ··` | none | reply `[state, default]` |
+| `0x40A2` | setGlobalFnInversion (`0x10`) | `11 dd fi 11 <0/1> ··` | `[state]` | reply `[state, default]` |
+| FN_INVERSION (`0x40A0`) | getGlobalFnInversion (`0x00`) | `11 dd fi 01 ··` | none | reply byte 0, low nibble = state |
+| `0x40A0` | setGlobalFnInversion (`0x10`) | `11 dd fi 11 <0/1> ··` | `[state]` | reply carries no state; the plugin reads it back with `0x00` |
 
-A long report on this feature with software ID 0 announces a change (Fn+Esc on the keyboard, or another host); the plugin re-reads the state with host `0xFF` and never writes. Reads address `0xFF`. A write addresses the current host slot read from HOSTS_INFO (`0x1815`) function `0x00`, reply byte 3; only a keyboard without HOSTS_INFO is written at `0xFF`. A write whose echoed state differs from the requested one fails.
+`0x40A3` reads address `0xFF`. A `0x40A3` write addresses the current host slot read from HOSTS_INFO (`0x1815`) function `0x00`, reply byte 3; only a keyboard without HOSTS_INFO is written at `0xFF`. A state byte other than `0`/`1` on `0x40A2`/`0x40A0` is logged once. A write whose echoed or read-back state differs from the requested one fails.
 
-### HOSTS_INFO (`0x1815`)
+Broadcasts: on `0x40A3` any long report with software ID 0 (Fn+Esc on the keyboard, or another host), on `0x40A2` an unsolicited function `0x10` report. The plugin re-reads the state and never writes. `0x40A0` announces nothing.
 
-| Function | Bytes sent | Params | Notes |
-|----------|-----------|--------|-------|
-| getFeatureInfo (`0x00`) | `11 dd fi 01 ··` | none | reply byte 0 capabilities, byte 2 host count, byte 3 current host (0-based) |
+### HOSTS_INFO (`0x1815`) and CHANGE_HOST (`0x1814`) - `lib/hidpp2/hosts.lua`
+
+| Feature | Function | Bytes sent | Params | Notes |
+|---------|----------|-----------|--------|-------|
+| HOSTS_INFO | getFeatureInfo (`0x00`) | `11 dd fi 01 ··` | none | reply byte 0 capabilities (bit 0 = names readable), byte 2 host count, byte 3 current host (0-based) |
+| HOSTS_INFO | getHostInfo (`0x10`) | `11 dd fi 11 <host> ··` | `[host]` | reply `[host, status, bus, pages, name length, name capacity]`; status `0` empty, `1` paired; bus `1` eQuad, `2` USB, `3` Bluetooth, `4` BLE, `5` BLE Pro |
+| HOSTS_INFO | getHostFriendlyName (`0x30`) | `11 dd fi 31 <host> <offset> ··` | `[host, byte offset]` | reply `[host, offset, 14 name bytes]` |
+| CHANGE_HOST | getHostInfo (`0x00`) | `11 dd fi 01 ··` | none | reply `[host count, current host, capabilities]` |
+| CHANGE_HOST | setCurrentHost (`0x10`) | `11 dd fi 11 <host> ··` | `[host]` | no reply: the device leaves for that host |
+
+**Easy-Switch.** A device with CHANGE_HOST gets the choice `easy_switch_host`, one option per host. With HOSTS_INFO each option names the computer paired to it: the name is read in 14-byte chunks by byte offset up to the reported name length, and cut at the first zero byte; a reply for another host or offset, or a refused read, leaves the option unnamed. A slot is empty only when its status is `0` and its name length is `0` (some devices report every slot with status `0`); an empty slot is labelled so and cannot be selected. Selecting a host beyond the count or an empty slot fails without a write; selecting the current host sends nothing. Otherwise setCurrentHost is sent without waiting for a reply, since the device leaves the link, and the new host is published as selected.
 
 ### BRIGHTNESS_CONTROL (`0x8040`) - `v2/mod.rs`
 
@@ -269,6 +307,138 @@ Keyboard backlight level + optional on/off. `parse_brightness_info` decodes getI
 | getOnOff (`0x30`) | `11 dd fi 31 ··` | none | reply byte 0 bit `0x01` = on (only meaningful when `has_on_off`) |
 | setOnOff (`0x40`) | `11 dd fi 41 <0/1> ··` | `[0/1]` | on/off toggle |
 
+### Setting modules - `lib/hidpp2/`
+
+The settings below are controls of the `controls` capability. Each is probed only when its feature is in the device's table; a probe the device refuses leaves that setting out and keeps the others. Multi-byte values are big-endian unless noted.
+
+Every write is read back, from a getter or from a reply in the getter's layout. A read-back that still carries the old value fails the write; a different value (firmware rounding) is published as read. Ranges and choices reach the host through `read_status` from the plugin's cache, which writes and broadcasts refresh; booleans reach it through `get_booleans`, which re-reads the SmartShift mode, the performance mode and the Fn inversion and returns the other booleans from the cache. Broadcast handling follows [protocol.md](protocol.md): the event path only reads.
+
+#### SMARTSHIFT_ENHANCED (`0x2111`) / SMARTSHIFT (`0x2110`) - `lib/hidpp2/wheel.lua`
+
+`0x2111` is used when present.
+
+| Feature | Function | Bytes sent | Params | Notes |
+|---------|----------|-----------|--------|-------|
+| `0x2111` | getCapabilities (`0x00`) | `11 dd fi 01 ··` | none | reply `[caps, default auto-disengage, default torque, max force]`; caps bit 0 = tunable torque |
+| `0x2111` | getRatchetControlMode (`0x10`) | `11 dd fi 11 ··` | none | reply `[mode, auto-disengage, torque %]` |
+| `0x2111` | setRatchetControlMode (`0x20`) | `11 dd fi 21 <mode> <auto> <torque> ··` | `0` = unchanged | reply as getRatchetControlMode |
+| `0x2110` | getRatchetControlMode (`0x00`) | `11 dd fi 01 ··` | none | reply `[mode, auto-disengage, default auto-disengage]` |
+| `0x2110` | setRatchetControlMode (`0x10`) | `11 dd fi 11 <mode> <auto> 00 ··` | `0` = unchanged | reply as getRatchetControlMode |
+
+Mode `1` is free spin, `2` ratchet; another mode is logged once. Auto-disengage `1`–`0xFE` is the wheel speed in quarter turns per second at which the ratchet lets go; `0xFF` keeps the ratchet. Controls: boolean `smartshift_ratchet` (re-read on every `get_booleans`, since the wheel button changes it), range `smartshift_threshold` 1–255, and range `smartshift_torque` 1–100 only with the tunable-torque bit. A write sends only the changed field and checks the reply.
+
+The values are volatile: the device forgets them when it powers down. The plugin remembers each field it wrote, per unit ID (or product and device number), and follows later wheel-button changes of a remembered mode; when the device initializes again with other values, it writes the remembered ones back.
+
+#### THUMBWHEEL (`0x2150`) - `lib/hidpp2/wheel.lua`
+
+| Function | Bytes sent | Params | Notes |
+|----------|-----------|--------|-------|
+| getThumbwheelStatus (`0x10`) | `11 dd fi 11 ··` | none | reply `[mode, flags]`; mode `0` native HID, `1` diverted to HID++; flags bit 0 = direction inverted |
+| setThumbwheelReporting (`0x20`) | `11 dd fi 21 <mode> <invert> 00 ··` | `[mode, invert]` | ack; the status is read back |
+
+Booleans `thumbwheel_invert` and `thumbwheel_diversion`. Diverted rotation events are not decoded, so a diverted thumb wheel sends nothing the host acts on.
+
+#### CROWN (`0x4600`) - `lib/hidpp2/wheel.lua`
+
+| Function | Bytes sent | Params | Notes |
+|----------|-----------|--------|-------|
+| getInfo (`0x00`) | `11 dd fi 01 ··` | none | reply byte 0 control capabilities; bit 2 = mechanised ratchet |
+| getMode (`0x10`) | `11 dd fi 11 ··` | none | reply `[reporting, ratchet, rotation timeout, short/long timeout, double-tap speed]`; ratchet `1` free, `2` ratchet |
+| setMode (`0x20`) | `11 dd fi 21 00 <ratchet> 00 00 00 ··` | same five bytes, `0` = unchanged | ack; the mode is read back |
+
+Boolean `crown_ratchet`, only with the mechanised-ratchet bit. Unverified on hardware.
+
+#### VERTICAL_SCROLLING (`0x2100`) / MOUSE_POINTER (`0x2200`) - `lib/hidpp2/pointer.lua`
+
+| Feature | Function | Bytes sent | Notes |
+|---------|----------|-----------|-------|
+| `0x2100` | getRollerInfo (`0x00`) | `11 dd fi 01 ··` | reply `[roller type, ratchets per turn, lines per notch]`; types `1` standard, `3` 3G, `4` micro-ratchet, `5` touchpad, `6` touchpad with natural scrolling; lines `0` = system default, `0xFF` = one page |
+| `0x2200` | getMousePointerInfo (`0x00`) | `11 dd fi 01 ··` | reply `[resolution_be, flags]`; flags bits 0–1 = acceleration (none, low, medium, high) |
+
+Read-only ranges `wheel_ratchets`, `wheel_lines`, `sensor_resolution` and `pointer_acceleration`. An unknown roller type is logged once.
+
+#### POINTER_MOTION_SCALING (`0x2205`) - `lib/hidpp2/pointer.lua`
+
+| Function | Bytes sent | Params | Notes |
+|----------|-----------|--------|-------|
+| getPointerScaling (`0x00`) | `11 dd fi 01 ··` | none | reply BE 8.8 fixed point; `0x0100` = 1× |
+| setPointerScaling (`0x10`) | `11 dd fi 11 <hi> <lo> 00 ··` | factor | the factor is read back with `0x00` |
+
+Range `pointer_speed` in percent, 13–300 (`0x0020`–`0x0300`). The plugin clamps the factor itself: some firmware stores any non-zero value. A stored factor outside the range is published at the nearest end.
+
+#### MODE_STATUS (`0x8090`) - `lib/hidpp2/pointer.lua`
+
+| Function | Bytes sent | Params | Notes |
+|----------|-----------|--------|-------|
+| getModeStatus (`0x00`) | `11 dd fi 01 ··` | none | reply byte 0 bit 0 = performance mode |
+| setModeStatus (`0x10`) | `11 dd fi 11 <status0> 00 01 00 ··` | `[status 0, status 1, mask 0, mask 1]` | only the masked performance bit changes; the state is read back |
+| getDeviceConfig (`0x20`) | `11 dd fi 21 ··` | none | reply BE-u16 capabilities; bit 0 = hardware switch, bit 1 = software switch |
+
+Boolean `performance_mode`, read-only without the software-switch bit (byte 1 bit 1). Unverified on hardware.
+
+#### BACKLIGHT2 (`0x1982`) - `lib/hidpp2/keyboard.lua`
+
+All multi-byte fields are little-endian.
+
+| Function | Bytes sent | Params | Notes |
+|----------|-----------|--------|-------|
+| getBacklightConfig (`0x00`) | `11 dd fi 01 ··` | none | reply `[enabled, options_le, effects_le, level, hands-out_le, hands-in_le, powered_le, not-powered_le]` |
+| setBacklightConfig (`0x10`) | `11 dd fi 11 <enabled> <options> FF <level> <4 × duration_le> ··` | 12 bytes | `0xFF` keeps the effect; persists |
+| getBacklightInfo (`0x20`) | `11 dd fi 21 ··` | none | reply `[level count, level, status, effect, …]`; status `0`–`5` (disabled, critical battery, automatic, automatic saturated, temporary manual, permanent manual) |
+
+Options: bits 0–2 enabled options (bit 2 power saving), bits 3–4 the mode (`1` automatic, `2` temporary manual, `3` permanent manual), bit 10 power saving supported, bit 11 automatic supported, bit 13 permanent manual supported. Durations are in 5-second units, up to `0x05A0`.
+
+A write re-reads the config and sends it back whole with one change, keeping option bits 5–7, the effect, the plugged-in and fourth durations. Temporary manual mode cannot be written and is sent as automatic. Controls: boolean `backlight`; boolean `backlight_auto` with permanent manual and automatic support (turning it off holds the level the keyboard shows); range `backlight_level` 0 to count−1 with permanent manual support, version 3 or later and more than one level (a level write selects permanent manual mode); boolean `backlight_power_save` with its support bit; range `backlight_timeout` in seconds, 5–7200, from version 3, setting both inactivity fades. The config and info are read back after a write. A function `0x00` report with software ID 0 announces a change (backlight keys, light sensor, battery) and both are re-read. A status above `5` is logged once.
+
+#### DISABLE_KEYS (`0x4521`) - `lib/hidpp2/keyboard.lua`
+
+| Function | Bytes sent | Params | Notes |
+|----------|-----------|--------|-------|
+| getCapabilities (`0x00`) | `11 dd fi 01 ··` | none | reply byte 0 = keys that can be disabled |
+| getDisabledKeys (`0x10`) | `11 dd fi 11 ··` | none | reply byte 0 = disabled keys |
+| setDisabledKeys (`0x20`) | `11 dd fi 21 <mask> ··` | `[mask]` | replaces the whole set; read back with `0x10` |
+
+Bits: 0 Caps Lock, 1 Num Lock, 2 Scroll Lock, 3 Insert, 4 Windows. One boolean per capable key: `disable_caps_lock`, `disable_num_lock`, `disable_scroll_lock`, `disable_insert`, `disable_windows_key`. An unsolicited function `0x20` report announces a new set.
+
+#### MULTI_PLATFORM (`0x4531`) / DUAL_PLATFORM (`0x4530`) - `lib/hidpp2/keyboard.lua`
+
+`0x4531` is used when present. Both are the choice `platform`, the key layout the keyboard sends.
+
+| Feature | Function | Bytes sent | Params | Notes |
+|---------|----------|-----------|--------|-------|
+| `0x4531` | getFeatureInfos (`0x00`) | `11 dd fi 01 ··` | none | reply `[caps_be, platform count, descriptor count, host count, current host, current platform]`; caps `0x0200` = software can set the platform; platform `0xFF` = none |
+| `0x4531` | getPlatformDescriptor (`0x10`) | `11 dd fi 11 <descriptor> ··` | `[descriptor]` | reply `[platform, descriptor, OS mask_be, from version, from revision, to version, to revision]` |
+| `0x4531` | getHostPlatform (`0x20`) | `11 dd fi 21 <host> ··` | `[host]` | reply `[host, status, platform, source, auto platform, auto descriptor]` |
+| `0x4531` | setHostPlatform (`0x30`) | `11 dd fi 31 <host> <platform> ··` | `[host, platform]` | read back with `0x20` |
+| `0x4530` | getPlatform (`0x00`) | `11 dd fi 01 ··` | none | reply byte 0: `0` iOS/macOS, `1` Android/Windows |
+| `0x4530` | setPlatform (`0x20`) | `11 dd fi 21 <platform> ··` | `[platform]` | read back with `0x00` |
+
+OS mask bits: `0x0100` Windows, `0x0200` Windows Embedded, `0x0400` Linux, `0x0800` ChromeOS, `0x1000` Android, `0x2000` macOS, `0x4000` iOS, `0x8000` webOS, `0x0001` Tizen. Each `0x4531` option lists the operating systems of all descriptors of its platform. A `0x4531` platform is set for the current host, and only with the set capability and a current host below the host count. Any unsolicited `0x4531` report, and a function `0x00` report on `0x4530`, announce a change. `0x4530`'s set function is not settled across implementations (some use `0x10`); `0x20` either takes the write or is refused, and the read-back decides. Unverified on hardware.
+
+#### LOCK_KEY_STATE (`0x4220`) - `lib/hidpp2/keyboard.lua`
+
+getLockState (`0x00`, `11 dd fi 01 ··`) answers byte 0: bit 0 Num Lock, bit 1 Caps Lock, bit 2 Scroll Lock. Read-only booleans `num_lock`, `caps_lock`, `scroll_lock`. Any unsolicited report announces a change. Other bits are logged once. Unverified on hardware.
+
+#### HAPTIC_FEEDBACK (`0x19B0`) - `lib/hidpp2/haptics.lua`
+
+| Function | Bytes sent | Params | Notes |
+|----------|-----------|--------|-------|
+| getHapticConfig (`0x10`) | `11 dd fi 11 ··` | none | reply `[flags, intensity %, levels]`; flags bit 0 = enabled, bit 1 = power saving |
+| setHapticConfig (`0x20`) | `11 dd fi 21 <flags> <intensity> 00 ··` | `[flags, intensity]` | reply in the getter's layout, the device's state after the write |
+
+Boolean `haptics` and range `haptic_intensity` 0–100. A write sends the whole flags byte with only the enable bit changed. An intensity above 100 is logged once.
+
+#### FORCE_SENSING_BUTTON (`0x19C0`) - `lib/hidpp2/haptics.lua`
+
+| Function | Bytes sent | Params | Notes |
+|----------|-----------|--------|-------|
+| getButtonCount (`0x00`) | `11 dd fi 01 ··` | none | reply byte 0 = buttons |
+| getButtonInfo (`0x10`) | `11 dd fi 11 <button> ··` | `[button]` | reply `[caps_be, default_be, max_be, min_be]`; caps bit 0 = threshold changeable |
+| getButtonConfig (`0x20`) | `11 dd fi 21 <button> ··` | `[button]` | reply BE-u16 activation threshold |
+| setButtonConfig (`0x30`) | `11 dd fi 31 <button> <hi> <lo> ··` | `[button, threshold]` | read back with `0x20` |
+
+One range `force_threshold_<button>` per button with the button's own min and max, in raw device units, read-only without the changeable bit. A button whose default lies outside its range is left out and logged.
+
 ---
 
 ## 5. RGB - `v2/rgb/`
@@ -279,11 +449,11 @@ LIGHTSPEED headsets and the G560 speaker expose a vendor collection (usage page 
 
 ### BASS_TONE (`0x8305`)
 
-`0x00` getBassToneLevel returns `[level]` (0–100), and `0x10 [level]` sets it. Exposed as the range control "Bass" (`bass_tone`); the G560's model profile names it "Subwoofer Volume" (`subwoofer_volume`).
+`0x00` getBassToneLevel returns `[level]` (0–100), and `0x10 [level]` sets it. Exposed as the range control `bass_tone`, labelled "Bass"; the G560's model profile labels it "Subwoofer Volume".
 
 ### G560 speaker
 
-Feature table: `0x0003`, `0x0005`, `0x8070` (4 zones), `0x8010` (G1), `0x8310` (10 bands, −20…+6 dB), `0x8320`, `0x8040` (brightness 0–100), `0x8305`. Each zone reports `00` Off, `01` Static, `03` Color Cycle, `07` (unidentified), `0A` Breathing. Native effects use COLOR_LED_EFFECTS `setZoneEffect` (`0x30`) with the same parameter layouts as RGB_EFFECTS. Its model profile adds the zone names (Left/Right Secondary, Left/Right Primary), the bass control's name and the brightness levels the firmware accepts (0, 25, 50, 100: getInfo reports four steps but not their values). The jack detection feature (`0x8320`) isn't used.
+Feature table: `0x0003`, `0x0005`, `0x8070` (4 zones), `0x8010` (G1), `0x8310` (10 bands, −20…+6 dB), `0x8320`, `0x8040` (brightness 0–100), `0x8305`. Each zone reports `00` Off, `01` Static, `03` Color Cycle, `07` (unidentified), `0A` Breathing. Native effects use COLOR_LED_EFFECTS `setZoneEffect` (`0x30`) with the same parameter layouts as RGB_EFFECTS. Its model profile adds the zone names (Left/Right Secondary, Left/Right Primary), the bass control's label and the brightness levels the firmware accepts (0, 25, 50, 100: getInfo reports four steps but not their values). The jack detection feature (`0x8320`) isn't used.
 
 ### RGB_EFFECTS (`0x8071`)
 
@@ -349,7 +519,7 @@ pixmap frames can leave one strip LED at its previous colour.
 | G502 Hero (`C08B`) | button names, default actions | as above |
 | PRO X TKL (`C352`, wpid `40B0`) | vendor key cells, G-keys on F1–F*n* | vendor keys in the generic row; F-keys not tied to G-key remaps |
 | G915 X (`C356`, wpid `40B5`) | vendor key cells, vendor key control ids | vendor keys in the generic row; G-keys and media keys not selectable from the keyboard picture |
-| G560 (`0A78`) | zone names, bass control name, brightness levels, EQ presets | location zone names, `bass_tone`, any brightness value, the same presets from the band frequencies |
+| G560 (`0A78`) | zone names, bass control label, brightness levels, EQ presets | location zone names, "Bass", any brightness value, the same presets from the band frequencies |
 
 ### PROFILE_MANAGEMENT (`0x8101`) - `lib/hidpp2/profile_mgmt.lua`
 

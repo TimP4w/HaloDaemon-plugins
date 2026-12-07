@@ -102,7 +102,7 @@ local function device_profile(dev)
   elseif pid == 0x0a78 then
     return {
       zone_names = { [0] = "Left Secondary", [1] = "Right Secondary", [2] = "Left Primary", [3] = "Right Primary" },
-      bass_key = "subwoofer_volume", bass_label = "Subwoofer Volume",
+      bass_label = "Subwoofer Volume",
       brightness_levels = { 0, 25, 50, 100 },
       eq_presets = TEN_BAND_PRESETS }
   end

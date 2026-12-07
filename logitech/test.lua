@@ -1260,7 +1260,7 @@ local function generic_path_tests(h, report)
 
   local function shape(result, dev, callbacks)
     local out = { capabilities = result.capabilities, channels = {}, controls = {}, buttons = {}, defaults = {},
-      keys = {}, presets = {}, labels = {} }
+      keys = {}, presets = {}, labels = {}, control_labels = {} }
     if dev.equalizer then
       for _, preset in ipairs(callbacks.get_equalizer(dev).presets) do out.presets[#out.presets + 1] = preset.id end
     end
@@ -1268,7 +1268,10 @@ local function generic_path_tests(h, report)
       out.channels[#out.channels + 1] = string.format("%s/%s/%d", channel.id, channel.topology, channel.led_count or 0)
     end
     for kind, list in pairs(result.controls or {}) do
-      for _, control in ipairs(list) do out.controls[#out.controls + 1] = kind .. ":" .. control.key end
+      for _, control in ipairs(list) do
+        out.controls[#out.controls + 1] = kind .. ":" .. control.key
+        out.control_labels[kind .. ":" .. control.key] = control.label
+      end
     end
     table.sort(out.controls)
     for _, button in ipairs(result.key_remap and result.key_remap.buttons or {}) do
@@ -1314,15 +1317,10 @@ local function generic_path_tests(h, report)
         { "Left Click", "Right Click", "Middle Click", "Back", "Button 5" },
         "generic spy buttons name the standard slots and number the rest")
     end
+    h:assert_eq(generic.controls, with_table.controls, model.name .. ": the generic path finds the same controls")
     if model.pid == 0x0a78 then
-      local renamed = {}
-      for i, key in ipairs(with_table.controls) do
-        renamed[i] = key == "ranges:subwoofer_volume" and "ranges:bass_tone" or key
-      end
-      table.sort(renamed)
-      h:assert_eq(generic.controls, renamed, "G560: the table only renames the bass control")
-    else
-      h:assert_eq(generic.controls, with_table.controls, model.name .. ": the generic path finds the same controls")
+      h:assert_eq({ generic.control_labels["ranges:bass_tone"], with_table.control_labels["ranges:bass_tone"] },
+        { "Bass", "Subwoofer Volume" }, "G560: the table only relabels the bass_tone control")
     end
   end
   local zones = { match = { vid = 0x046d, pid = 0xc0de, usage_page = 0xff00, usage = 1 }, transport = fake_transport(joined(
@@ -1618,6 +1616,400 @@ local function bolt_session_tests(h, report)
     "a refused pairing is cancelled and the flags restored")
 end
 
+local function mx_settings_tests(h)
+  local function plugin() return halod.require("lib.hidpp2")(halod.require("lib.hidpp1")) end
+  local function frame(index, address, data) return wire_frame(0x11, 0xff, index, address, data) end
+  local function chars(text) return { text:byte(1, -1) } end
+  local function open(codes, replies, options)
+    options = options or {}
+    local walk = { wire_frame(0x10, 0xff, 0x00, 0x0a, { 1 }), frame(1, 0x0a, { #codes + 1 }),
+      frame(1, 0x1a, { 0x00, 0x01 }) }
+    for _, code in ipairs(codes) do
+      walk[#walk + 1] = frame(1, 0x1a, { code >> 8, code & 0xff, 0, (options.versions or {})[code] or 0 })
+    end
+    local callbacks = options.callbacks or plugin()
+    local dev = { match = { vid = 0x046d, pid = 0xc0de, usage_page = 0xff00, usage = 1 },
+      transport = fake_transport(joined(walk, replies)) }
+    local result = callbacks.initialize(dev)
+    return dev, result, callbacks
+  end
+  local function requests(dev, index, width)
+    local out = {}
+    for _, w in ipairs(dev.transport.written) do
+      if w[3] == index then out[#out + 1] = { table.unpack(w, 4, 4 + (width or 3)) } end
+    end
+    return out
+  end
+  local function reset(dev, replies)
+    dev.transport.written, dev.transport.replies = {}, replies or {}
+  end
+  local function control(result, kind, key)
+    for _, entry in ipairs(result.controls and result.controls[kind] or {}) do
+      if entry.key == key then return entry end
+    end
+  end
+  local function keys(result, kind)
+    local out = {}
+    for _, entry in ipairs(result.controls and result.controls[kind] or {}) do out[#out + 1] = entry.key end
+    return out
+  end
+  local function booleans(callbacks, dev)
+    local out = {}
+    for _, entry in ipairs(callbacks.get_booleans(dev)) do out[entry.key] = entry.value end
+    return out
+  end
+  local function fails(fn, ...)
+    local ok, err = pcall(fn, ...)
+    return not ok and tostring(err) or nil
+  end
+  local function broadcast(callbacks, dev, index, func, data)
+    return callbacks.event(dev, { transport = "hid", report = frame(index, func << 4, data) })
+  end
+  local original_log, logged = log, {}
+  log = function(message, level) if level ~= "debug" and level ~= "trace" then logged[#logged + 1] = message end end
+
+  local shift, shift_result, shift_callbacks = open({ 0x2111 }, {
+    frame(2, 0x0a, { 0x01, 10, 50, 40 }), frame(2, 0x1a, { 2, 30, 50 }) })
+  h:assert(shift_result.ok, "a SmartShift wheel initializes")
+  h:assert_eq(requests(shift, 2), { { 0x0a, 0, 0, 0 }, { 0x1a, 0, 0, 0 } },
+    "SmartShift reads its capabilities (fn 0) then its status (fn 1)")
+  h:assert_eq(keys(shift_result, "booleans"), { "smartshift_ratchet" }, "SmartShift exposes the ratchet mode")
+  h:assert_eq({ shift_result.ranges.smartshift_threshold, shift_result.ranges.smartshift_torque }, { 30, 50 },
+    "the threshold and the torque come from the status reply")
+  h:assert_eq(control(shift_result, "ranges", "smartshift_threshold").max, 255,
+    "the threshold reaches 0xFF, a permanent ratchet")
+  reset(shift, { frame(2, 0x2a, { 2, 20, 50 }) })
+  shift_callbacks.set_range(shift, "smartshift_threshold", 20)
+  h:assert_eq(requests(shift, 2), { { 0x2a, 0, 20, 0 } }, "a threshold write leaves the mode and torque unchanged")
+  reset(shift, { frame(2, 0x2a, { 1, 20, 50 }) })
+  shift_callbacks.set_boolean(shift, "smartshift_ratchet", false)
+  h:assert_eq(requests(shift, 2), { { 0x2a, 1, 0, 0 } }, "free spin is mode 1")
+  reset(shift, { frame(2, 0x2a, { 1, 20, 80 }) })
+  shift_callbacks.set_range(shift, "smartshift_torque", 80)
+  h:assert_eq(requests(shift, 2), { { 0x2a, 0, 0, 80 } }, "a torque write carries only the torque")
+  h:assert_eq(shift_callbacks.read_status(shift).ranges, { smartshift_threshold = 20, smartshift_torque = 80 },
+    "the written SmartShift values reach the host")
+  reset(shift, { frame(2, 0x2a, { 1, 20, 80 }) })
+  h:assert(fails(shift_callbacks.set_range, shift, "smartshift_threshold", 40),
+    "a SmartShift reply that keeps the old threshold fails the write")
+  reset(shift, { frame(2, 0x1a, { 2, 20, 80 }) })
+  h:assert_eq(booleans(shift_callbacks, shift).smartshift_ratchet, true,
+    "the ratchet mode is re-read, the wheel button changes it")
+  h:assert_eq(requests(shift, 2), { { 0x1a, 0, 0, 0 } }, "the ratchet re-read is one status request")
+  local again = open({ 0x2111 }, { frame(2, 0x0a, { 0x01, 10, 50, 40 }), frame(2, 0x1a, { 1, 30, 50 }),
+    frame(2, 0x2a, { 2, 20, 80 }) }, { callbacks = shift_callbacks })
+  h:assert_eq(requests(again, 2), { { 0x0a, 0, 0, 0 }, { 0x1a, 0, 0, 0 }, { 0x2a, 2, 20, 80 } },
+    "a reconnected wheel gets the SmartShift values it lost")
+  local fresh = open({ 0x2111 }, { frame(2, 0x0a, { 0x00 }), frame(2, 0x1a, { 2, 30, 0 }) })
+  h:assert_eq(#requests(fresh, 2), 2, "a wheel nothing was written to is only read")
+  h:assert_eq(keys(select(2, open({ 0x2111 }, { frame(2, 0x0a, { 0x00 }), frame(2, 0x1a, { 2, 30, 0 }) })), "ranges"),
+    { "smartshift_threshold" }, "torque is offered only with the tunable-torque capability")
+
+  local before_unknown = #logged
+  local legacy, legacy_result, legacy_callbacks = open({ 0x2110 }, { frame(2, 0x0a, { 7, 0xff, 10 }) })
+  h:assert_eq(requests(legacy, 2), { { 0x0a, 0, 0, 0 } }, "the older SmartShift reads its status with fn 0")
+  h:assert_eq(#logged, before_unknown + 1, "an unknown SmartShift mode is logged")
+  h:assert_eq(legacy_result.ranges.smartshift_threshold, 255, "auto-disengage 0xFF is the top of the range")
+  reset(legacy, { frame(2, 0x1a, { 2, 0xff, 10 }) })
+  legacy_callbacks.set_boolean(legacy, "smartshift_ratchet", true)
+  h:assert_eq(requests(legacy, 2), { { 0x1a, 2, 0, 0 } }, "the older SmartShift writes with fn 1")
+  local preferred = open({ 0x2111, 0x2110 }, { frame(2, 0x0a, { 0 }), frame(2, 0x1a, { 2, 30, 0 }) })
+  h:assert_eq({ #requests(preferred, 2), #requests(preferred, 3) }, { 2, 0 }, "SmartShift Enhanced is preferred over SmartShift")
+
+  local wheel, wheel_result, wheel_callbacks = open({ 0x2150 }, { frame(2, 0x1a, { 0, 0 }) })
+  h:assert_eq(requests(wheel, 2), { { 0x1a, 0, 0, 0 } }, "the thumb wheel reads its status with fn 1")
+  h:assert_eq(keys(wheel_result, "booleans"), { "thumbwheel_invert", "thumbwheel_diversion" },
+    "the thumb wheel exposes direction and diversion")
+  reset(wheel, { frame(2, 0x2a, {}), frame(2, 0x1a, { 0, 1 }) })
+  wheel_callbacks.set_boolean(wheel, "thumbwheel_invert", true)
+  h:assert_eq(requests(wheel, 2), { { 0x2a, 0, 1, 0 }, { 0x1a, 0, 0, 0 } },
+    "an inversion write keeps native reporting and reads the status back")
+  reset(wheel, { frame(2, 0x2a, {}), frame(2, 0x1a, { 1, 1 }) })
+  wheel_callbacks.set_boolean(wheel, "thumbwheel_diversion", true)
+  h:assert_eq(requests(wheel, 2), { { 0x2a, 1, 1, 0 }, { 0x1a, 0, 0, 0 } }, "diversion is reporting mode 1")
+  reset(wheel, { frame(2, 0x2a, {}), frame(2, 0x1a, { 1, 1 }) })
+  h:assert(fails(wheel_callbacks.set_boolean, wheel, "thumbwheel_invert", false),
+    "a thumb wheel that keeps its direction fails the write")
+
+  local crown, crown_result, crown_callbacks = open({ 0x4600 }, {
+    frame(2, 0x0a, { 0x04, 0, 0, 24, 0, 24 }), frame(2, 0x1a, { 1, 1, 0, 0, 0 }) })
+  h:assert_eq(keys(crown_result, "booleans"), { "crown_ratchet" }, "a crown with a mechanised ratchet exposes it")
+  reset(crown, { frame(2, 0x2a, {}), frame(2, 0x1a, { 1, 2, 0, 0, 0 }) })
+  crown_callbacks.set_boolean(crown, "crown_ratchet", true)
+  h:assert_eq(requests(crown, 2, 5), { { 0x2a, 0, 2, 0, 0, 0 }, { 0x1a, 0, 0, 0, 0, 0 } },
+    "a crown ratchet write leaves every other mode field unchanged and is read back")
+  local plain_crown, plain_result = open({ 0x4600 }, { frame(2, 0x0a, { 0x03 }) })
+  h:assert_eq({ #requests(plain_crown, 2), keys(plain_result, "booleans") }, { 1, {} },
+    "a crown without a ratchet only answers its info")
+
+  local pages = { frame(2, 0x2a, { 0, 0, 0, 0x00, 0x64, 0xe0, 0x32, 0x01, 0x90, 0x03, 0x20, 0x06, 0x40, 0x0c, 0x80, 0x19 }),
+    frame(2, 0x2a, { 0, 0, 1, 0x00 }) }
+  local function params(dpi, lod) return frame(2, 0x5a, { 0, dpi >> 8, dpi & 0xff, 0x03, 0x20, dpi >> 8, dpi & 0xff, 0x03, 0x20, lod }) end
+  local sensor, sensor_result, sensor_callbacks = open({ 0x2202 }, joined(
+    { frame(2, 0x0a, { 1 }), frame(2, 0x1a, { 0, 5, 0x03 }) }, pages, { params(800, 2) }))
+  h:assert_eq(requests(sensor, 2), { { 0x0a, 0, 0, 0 }, { 0x1a, 0, 0, 0 }, { 0x2a, 0, 0, 0 }, { 0x2a, 0, 0, 1 },
+    { 0x5a, 0, 0, 0 } }, "extended DPI reads the sensors, sensor 0's capabilities, its X ranges page by page and its parameters")
+  h:assert_eq(sensor_result.dpi.available_dpis, { 100, 150, 200, 250, 300, 350, 400, 800, 1600, 3200, 6400 },
+    "a range marker steps from the previous value; a word split across pages is joined")
+  h:assert_eq(sensor_result.dpi.current, 800, "the current DPI is the X parameter")
+  h:assert(sensor_result.capabilities[1] == "dpi", "extended DPI publishes the dpi capability")
+  reset(sensor, { params(800, 2), frame(2, 0x6a, { 0 }), params(1600, 2) })
+  sensor_callbacks.set_dpi(sensor, 1600)
+  h:assert_eq(requests(sensor, 2, 6), { { 0x5a, 0, 0, 0, 0, 0, 0 }, { 0x6a, 0, 0x06, 0x40, 0x06, 0x40, 2 },
+    { 0x5a, 0, 0, 0, 0, 0, 0 } }, "a DPI write locks Y to X, keeps the lift-off distance and is read back")
+  reset(sensor, { params(1600, 2), frame(2, 0x6a, { 0 }), params(1600, 2), frame(2, 0x6a, { 0 }), params(3200, 2) })
+  sensor_callbacks.set_dpi(sensor, 3200)
+  h:assert_eq(#requests(sensor, 2), 5, "a DPI the sensor did not take is written once more")
+  reset(sensor, { params(3200, 2), frame(2, 0x6a, { 0 }), params(3200, 2), frame(2, 0x6a, { 0 }), params(3200, 2) })
+  h:assert(fails(sensor_callbacks.set_dpi, sensor, 400), "a DPI the sensor keeps refusing fails the write")
+  reset(sensor, { params(400, 2) })
+  local dpi_event = broadcast(sensor_callbacks, sensor, 2, 0, { 0, 0x01, 0x90 })
+  h:assert(dpi_event and dpi_event.state_changed, "a DPI broadcast reports a state change")
+  h:assert_eq({ requests(sensor, 2), sensor.current_dpi }, { { { 0x5a, 0, 0, 0 } }, 400 },
+    "a DPI broadcast re-reads the parameters and writes nothing")
+  local flat, _, flat_callbacks = open({ 0x2202 }, joined(
+    { frame(2, 0x0a, { 1 }), frame(2, 0x1a, { 0, 5, 0x00 }) }, pages, { params(800, 0) }))
+  reset(flat, { params(800, 0), frame(2, 0x6a, { 0 }), params(1600, 0) })
+  flat_callbacks.set_dpi(flat, 1600)
+  h:assert_eq(requests(flat, 2, 6)[2], { 0x6a, 0, 0x06, 0x40, 0, 0, 0 },
+    "a sensor without a Y axis or lift-off control gets zero for both")
+
+  local hosts, hosts_result, hosts_callbacks = open({ 0x1814, 0x1815 }, {
+    frame(2, 0x0a, { 3, 0, 0 }), frame(3, 0x0a, { 0x03, 0, 3, 0 }),
+    frame(3, 0x1a, { 0, 1, 3, 1, 18, 32 }),
+    frame(3, 0x3a, joined({ 0, 0 }, chars("Living Room La"))), frame(3, 0x3a, joined({ 0, 14 }, chars("ptop"))),
+    frame(3, 0x1a, { 1, 0, 4, 1, 3, 32 }), frame(3, 0x3a, joined({ 1, 0 }, chars("Mac"))),
+    frame(3, 0x1a, { 2, 0, 0, 0, 0, 32 }) })
+  h:assert_eq(requests(hosts, 3), { { 0x0a, 0, 0, 0 }, { 0x1a, 0, 0, 0 }, { 0x3a, 0, 0, 0 }, { 0x3a, 0, 14, 0 },
+    { 0x1a, 1, 0, 0 }, { 0x3a, 1, 0, 0 }, { 0x1a, 2, 0, 0 } }, "host names are read 14 bytes at a time by offset")
+  local host_choice = control(hosts_result, "choices", "easy_switch_host")
+  h:assert_eq({ host_choice.options[1].label, host_choice.options[2].label, host_choice.options[3].label },
+    { "Host 1: Living Room Laptop", "Host 2: Mac", "Host 3 (empty)" },
+    "each host is named by its computer; a slot reported empty that holds a name is paired")
+  h:assert_eq(hosts_result.choices.easy_switch_host, 0, "the current host is selected")
+  reset(hosts)
+  h:assert(fails(hosts_callbacks.set_choice, hosts, "easy_switch_host", 2), "an empty host slot is refused")
+  h:assert(fails(hosts_callbacks.set_choice, hosts, "easy_switch_host", 3), "a host beyond the count is refused")
+  hosts_callbacks.set_choice(hosts, "easy_switch_host", 0)
+  h:assert_eq(#hosts.transport.written, 0, "switching to the current host sends nothing")
+  hosts_callbacks.set_choice(hosts, "easy_switch_host", 1)
+  h:assert_eq(requests(hosts, 2), { { 0x1a, 1, 0, 0 } }, "a host switch is one setCurrentHost request")
+  h:assert_eq(#hosts.transport.written, 1, "the switch waits for no reply: the device leaves")
+  h:assert_eq(hosts_callbacks.read_status(hosts).choices.easy_switch_host, 1, "the new host is reported")
+  local _, bare_result = open({ 0x1814 }, { frame(2, 0x0a, { 2, 0, 0 }) })
+  local bare_choice = control(bare_result, "choices", "easy_switch_host")
+  h:assert_eq({ bare_choice.options[1].label, bare_choice.options[2].label }, { "Host 1", "Host 2" },
+    "without HOSTS_INFO the hosts are numbered")
+
+  local function backlight_config(mode, level, out, enabled)
+    return frame(2, 0x0a, { enabled == false and 0 or 1, 0x24 | (mode << 3), 0x2c, 0x07, 0x00, level, out, 0,
+      out, 0, 0x3c, 0, 0x78, 0 })
+  end
+  local function backlight_info(level, status) return frame(2, 0x2a, { 8, level, status or 2, 0 }) end
+  local light, light_result, light_callbacks = open({ 0x1982 }, { backlight_config(1, 4, 12), backlight_info(4) },
+    { versions = { [0x1982] = 3 } })
+  h:assert_eq(requests(light, 2), { { 0x0a, 0, 0, 0 }, { 0x2a, 0, 0, 0 } }, "the backlight reads its config then its info")
+  h:assert_eq({ keys(light_result, "booleans"), keys(light_result, "ranges") },
+    { { "backlight", "backlight_auto", "backlight_power_save" }, { "backlight_level", "backlight_timeout" } },
+    "a version 3 backlight with manual, automatic and power-saving support exposes each")
+  h:assert_eq({ light_result.ranges.backlight_level, light_result.ranges.backlight_timeout }, { 4, 60 },
+    "the level comes from the info and the timeout is in seconds")
+  h:assert_eq(booleans(light_callbacks, light), { backlight = true, backlight_auto = true, backlight_power_save = true },
+    "the backlight booleans come from the config")
+  reset(light, { backlight_config(1, 4, 12), backlight_info(4), frame(2, 0x1a, {}),
+    backlight_config(3, 6, 12), backlight_info(6, 5) })
+  light_callbacks.set_range(light, "backlight_level", 6)
+  h:assert_eq(requests(light, 2, 12)[3], { 0x1a, 1, 0x3c, 0xff, 6, 12, 0, 12, 0, 0x3c, 0, 0x78, 0 },
+    "a level write is a whole config in permanent manual mode with the effect unchanged and the other bits kept")
+  h:assert_eq(#requests(light, 2), 5, "a backlight write reads the config first and back afterwards")
+  reset(light, { backlight_config(3, 6, 12), backlight_info(6, 5), frame(2, 0x1a, {}),
+    backlight_config(3, 6, 6), backlight_info(6, 5) })
+  light_callbacks.set_range(light, "backlight_timeout", 30)
+  h:assert_eq(requests(light, 2, 12)[3], { 0x1a, 1, 0x3c, 0xff, 6, 6, 0, 6, 0, 0x3c, 0, 0x78, 0 },
+    "a timeout sets both inactivity fades in 5-second units")
+  reset(light, { backlight_config(3, 6, 6), backlight_info(6, 5), frame(2, 0x1a, {}),
+    backlight_config(3, 6, 6), backlight_info(6, 5) })
+  h:assert(fails(light_callbacks.set_boolean, light, "backlight", false), "a backlight that stays on fails the write")
+  reset(light, { backlight_config(2, 6, 6), backlight_info(6, 4), frame(2, 0x1a, {}),
+    backlight_config(1, 6, 6, false), backlight_info(6, 0) })
+  light_callbacks.set_boolean(light, "backlight", false)
+  h:assert_eq(requests(light, 2, 3)[3], { 0x1a, 0, 0x2c, 0xff }, "temporary manual mode is written as automatic")
+  reset(light, { backlight_config(1, 2, 6), backlight_info(2) })
+  local light_event = broadcast(light_callbacks, light, 2, 0, { 8, 2, 2, 0 })
+  h:assert(light_event and light_event.state_changed, "a backlight broadcast reports a state change")
+  h:assert_eq(requests(light, 2), { { 0x0a, 0, 0, 0 }, { 0x2a, 0, 0, 0 } }, "a backlight broadcast only re-reads")
+  h:assert_eq(light_callbacks.read_status(light).ranges.backlight_level, 2, "the re-read level reaches the host")
+  local _, old_light = open({ 0x1982 }, { backlight_config(1, 4, 12), backlight_info(4) })
+  h:assert_eq(keys(old_light, "ranges"), {}, "level and timeout need backlight version 3")
+
+  local fn, fn_result, fn_callbacks = open({ 0x40a2 }, { frame(2, 0x0a, { 1, 0 }) })
+  h:assert_eq({ requests(fn, 2), keys(fn_result, "booleans") }, { { { 0x0a, 0, 0, 0 } }, { "fn_inversion" } },
+    "Fn inversion with a default state reads fn 0")
+  reset(fn, { frame(2, 0x1a, { 0, 0 }) })
+  fn_callbacks.set_boolean(fn, "fn_inversion", false)
+  h:assert_eq(requests(fn, 2), { { 0x1a, 0, 0, 0 } }, "its write carries only the state")
+  reset(fn, { frame(2, 0x1a, { 0, 0 }) })
+  h:assert(fails(fn_callbacks.set_boolean, fn, "fn_inversion", true), "a reply with the old state fails the write")
+  reset(fn, { frame(2, 0x0a, { 1, 0 }) })
+  h:assert(broadcast(fn_callbacks, fn, 2, 1, { 1, 0 }).state_changed, "an unsolicited fn 1 report is a broadcast")
+  h:assert_eq(requests(fn, 2), { { 0x0a, 0, 0, 0 } }, "the Fn-inversion broadcast re-reads the state")
+  reset(fn, { frame(2, 0x0a, { 1, 0 }) })
+  h:assert_eq({ broadcast(fn_callbacks, fn, 2, 0, { 1, 0 }), #fn.transport.written }, { nil, 0 },
+    "an unsolicited fn 0 report is not")
+  local legacy_fn, _, legacy_fn_callbacks = open({ 0x40a0 }, { frame(2, 0x0a, { 0x11 }) })
+  reset(legacy_fn, { frame(2, 0x0a, { 0x31 }) })
+  h:assert_eq(booleans(legacy_fn_callbacks, legacy_fn).fn_inversion, true, "the oldest Fn inversion is the low nibble")
+  reset(legacy_fn, { frame(2, 0x1a, {}), frame(2, 0x0a, { 0x10 }) })
+  legacy_fn_callbacks.set_boolean(legacy_fn, "fn_inversion", false)
+  h:assert_eq(requests(legacy_fn, 2), { { 0x1a, 0, 0, 0 }, { 0x0a, 0, 0, 0 } },
+    "the oldest Fn inversion answers no state, so the write is read back")
+  reset(legacy_fn, { frame(2, 0x1a, {}), frame(2, 0x0a, { 0x10 }) })
+  h:assert(fails(legacy_fn_callbacks.set_boolean, legacy_fn, "fn_inversion", true), "and a kept state fails it")
+  local both_fn = open({ 0x40a0, 0x40a2 }, { frame(3, 0x0a, { 0, 0 }) })
+  h:assert_eq({ #requests(both_fn, 2), #requests(both_fn, 3) }, { 0, 1 }, "0x40a2 is preferred over 0x40a0")
+
+  local keys_dev, keys_result, keys_callbacks = open({ 0x4521 }, { frame(2, 0x0a, { 0x13 }), frame(2, 0x1a, { 0x01 }) })
+  h:assert_eq(keys(keys_result, "booleans"), { "disable_caps_lock", "disable_num_lock", "disable_windows_key" },
+    "only the keys the capability mask names can be disabled")
+  h:assert_eq(booleans(keys_callbacks, keys_dev),
+    { disable_caps_lock = true, disable_num_lock = false, disable_windows_key = false }, "the disabled set decodes")
+  reset(keys_dev, { frame(2, 0x2a, { 0x03 }), frame(2, 0x1a, { 0x03 }) })
+  keys_callbacks.set_boolean(keys_dev, "disable_num_lock", true)
+  h:assert_eq(requests(keys_dev, 2), { { 0x2a, 0x03, 0, 0 }, { 0x1a, 0, 0, 0 } },
+    "disabling a key writes the whole set and reads it back")
+  reset(keys_dev, { frame(2, 0x2a, { 0x03 }), frame(2, 0x1a, { 0x03 }) })
+  h:assert(fails(keys_callbacks.set_boolean, keys_dev, "disable_caps_lock", false), "a kept key fails the write")
+  reset(keys_dev, { frame(2, 0x1a, { 0x10 }) })
+  h:assert(broadcast(keys_callbacks, keys_dev, 2, 2, { 0x10 }).state_changed, "an unsolicited fn 2 report is a broadcast")
+  h:assert_eq(booleans(keys_callbacks, keys_dev).disable_windows_key, true, "the broadcast re-reads the disabled set")
+
+  local multi, multi_result, multi_callbacks = open({ 0x4531 }, { frame(2, 0x0a, { 0x02, 0x00, 2, 3, 3, 1, 1 }),
+    frame(2, 0x1a, { 0, 0, 0x01, 0x00 }), frame(2, 0x1a, { 0, 1, 0x04, 0x00 }), frame(2, 0x1a, { 1, 2, 0x20, 0x00 }) })
+  h:assert_eq(requests(multi, 2), { { 0x0a, 0, 0, 0 }, { 0x1a, 0, 0, 0 }, { 0x1a, 1, 0, 0 }, { 0x1a, 2, 0, 0 } },
+    "the platforms are named from every descriptor")
+  local layout = control(multi_result, "choices", "platform")
+  h:assert_eq({ layout.options[1].label, layout.options[2].label, multi_result.choices.platform },
+    { "Windows / Linux", "macOS", 1 }, "each platform lists its operating systems")
+  reset(multi, { frame(2, 0x3a, {}), frame(2, 0x2a, { 1, 1, 0, 3 }) })
+  multi_callbacks.set_choice(multi, "platform", 0)
+  h:assert_eq(requests(multi, 2), { { 0x3a, 1, 0, 0 }, { 0x2a, 1, 0, 0 } },
+    "a platform is set for the current host and read back")
+  reset(multi, { frame(2, 0x3a, {}), frame(2, 0x2a, { 1, 1, 0, 3 }) })
+  h:assert(fails(multi_callbacks.set_choice, multi, "platform", 1), "a host that keeps its platform fails the write")
+  reset(multi, { frame(2, 0x0a, { 0x02, 0x00, 2, 3, 3, 1, 1 }) })
+  h:assert(broadcast(multi_callbacks, multi, 2, 3, { 1, 1, 2 }).state_changed, "any unsolicited platform report is a broadcast")
+  h:assert_eq(multi_callbacks.read_status(multi).choices.platform, 1, "the broadcast re-reads the platform")
+  local fixed, _, fixed_callbacks = open({ 0x4531 }, { frame(2, 0x0a, { 0x01, 0x00, 1, 0, 3, 1, 0 }) })
+  reset(fixed)
+  h:assert(fails(fixed_callbacks.set_choice, fixed, "platform", 0) and #fixed.transport.written == 0,
+    "a device without the set capability is not written")
+  local dual, dual_result, dual_callbacks = open({ 0x4530 }, { frame(2, 0x0a, { 1 }) })
+  h:assert_eq(dual_result.choices.platform, 1, "the two-platform feature reads fn 0")
+  reset(dual, { frame(2, 0x2a, { 0 }), frame(2, 0x0a, { 0 }) })
+  dual_callbacks.set_choice(dual, "platform", 0)
+  h:assert_eq(requests(dual, 2), { { 0x2a, 0, 0, 0 }, { 0x0a, 0, 0, 0 } }, "it is set with fn 2 and read back")
+
+  local locks, locks_result, locks_callbacks = open({ 0x4220 }, { frame(2, 0x0a, { 0x02 }) })
+  h:assert(control(locks_result, "booleans", "caps_lock").read_only, "lock key states are read-only")
+  h:assert_eq(booleans(locks_callbacks, locks), { num_lock = false, caps_lock = true, scroll_lock = false },
+    "bit 0 is Num Lock, bit 1 Caps Lock, bit 2 Scroll Lock")
+  reset(locks, { frame(2, 0x0a, { 0x05 }) })
+  h:assert(broadcast(locks_callbacks, locks, 2, 0, { 0x05 }).state_changed, "a lock-key report is a broadcast")
+  h:assert_eq({ requests(locks, 2), booleans(locks_callbacks, locks) },
+    { { { 0x0a, 0, 0, 0 } }, { num_lock = true, caps_lock = false, scroll_lock = true } },
+    "the broadcast re-reads the lock keys")
+
+  local cell, cell_result, cell_callbacks = open({ 0x1000 }, {})
+  h:assert_eq(cell_result.capabilities, { "battery" }, "BATTERY_STATUS publishes a battery")
+  local function battery(level, status)
+    reset(cell, { frame(2, 0x0a, { level, 0, status }) })
+    return cell_callbacks.get_batteries(cell)[1]
+  end
+  local discharging = battery(50, 0)
+  h:assert_eq({ discharging.level, discharging.status }, { 50, "discharging" }, "status 0 is discharging")
+  h:assert_eq(requests(cell, 2), { { 0x0a, 0, 0, 0 } }, "the battery level is fn 0")
+  local charging = battery(30, 2)
+  h:assert_eq({ charging.level, charging.status }, { 30, "charging" }, "almost full is charging")
+  local full = battery(0, 3)
+  h:assert_eq({ full.level, full.status }, { 100, "full" }, "a completed charge is a full battery")
+  h:assert_eq(battery(0, 1), nil, "charging without a level is no reading")
+  before_unknown = #logged
+  h:assert_eq(battery(40, 9).status, "unknown", "a status above 7 is unknown")
+  h:assert_eq(#logged, before_unknown + 1, "and is logged")
+  reset(cell, { frame(2, 0x0a, { 45, 0, 0 }) })
+  h:assert(broadcast(cell_callbacks, cell, 2, 0, { 45, 0, 0 }).state_changed, "a battery broadcast reports a change")
+
+  local info_dev, info_result = open({ 0x2100, 0x2200 }, { frame(2, 0x0a, { 0x04, 24, 3 }),
+    frame(3, 0x0a, { 0x03, 0xe8, 0x02 }) })
+  h:assert_eq({ requests(info_dev, 2), requests(info_dev, 3) }, { { { 0x0a, 0, 0, 0 } }, { { 0x0a, 0, 0, 0 } } },
+    "wheel and pointer information are one fn 0 read each")
+  h:assert_eq({ info_result.ranges.wheel_ratchets, info_result.ranges.wheel_lines,
+    info_result.ranges.sensor_resolution, info_result.ranges.pointer_acceleration }, { 24, 3, 1000, 2 },
+    "ratchets, lines, sensor resolution and acceleration decode")
+  h:assert(control(info_result, "ranges", "sensor_resolution").read_only, "the information is read-only")
+
+  local speed, speed_result, speed_callbacks = open({ 0x2205 }, { frame(2, 0x0a, { 0x01, 0x00 }) })
+  h:assert_eq(speed_result.ranges.pointer_speed, 100, "0x0100 is 1x")
+  reset(speed, { frame(2, 0x1a, { 0x02, 0x00 }), frame(2, 0x0a, { 0x02, 0x00 }) })
+  speed_callbacks.set_range(speed, "pointer_speed", 200)
+  h:assert_eq(requests(speed, 2), { { 0x1a, 0x02, 0x00, 0 }, { 0x0a, 0, 0, 0 } },
+    "a speed is written in 8.8 fixed point and read back")
+  reset(speed, { frame(2, 0x1a, { 0x03, 0x00 }), frame(2, 0x0a, { 0x03, 0x00 }) })
+  speed_callbacks.set_range(speed, "pointer_speed", 900)
+  h:assert_eq(requests(speed, 2)[1], { 0x1a, 0x03, 0x00, 0 }, "a speed is clamped to 3x before the write")
+  reset(speed, { frame(2, 0x1a, { 0x03, 0x00 }), frame(2, 0x0a, { 0x03, 0x00 }) })
+  h:assert(fails(speed_callbacks.set_range, speed, "pointer_speed", 50), "a kept speed fails the write")
+  local _, wild = open({ 0x2205 }, { frame(2, 0x0a, { 0xff, 0xff }) })
+  h:assert_eq(wild.ranges.pointer_speed, 300, "a stored factor beyond 3x reads as 3x")
+
+  local mode, mode_result, mode_callbacks = open({ 0x8090 }, { frame(2, 0x2a, { 0x00, 0x02 }), frame(2, 0x0a, { 0x01 }) })
+  h:assert_eq(requests(mode, 2), { { 0x2a, 0, 0, 0 }, { 0x0a, 0, 0, 0 } }, "mode status reads its config then its state")
+  h:assert(not control(mode_result, "booleans", "performance_mode").read_only, "a software switch makes it writable")
+  reset(mode, { frame(2, 0x1a, {}), frame(2, 0x0a, { 0x00 }) })
+  mode_callbacks.set_boolean(mode, "performance_mode", false)
+  h:assert_eq(requests(mode, 2, 4), { { 0x1a, 0, 0, 0x01, 0 }, { 0x0a, 0, 0, 0, 0 } },
+    "a mode write masks the performance bit and is read back")
+  local _, locked = open({ 0x8090 }, { frame(2, 0x2a, { 0x02, 0x01 }), frame(2, 0x0a, { 0x00 }) })
+  h:assert(control(locked, "booleans", "performance_mode").read_only, "a hardware-only switch is read-only")
+
+  local buzz, buzz_result, buzz_callbacks = open({ 0x19b0 }, { frame(2, 0x1a, { 0x03, 60, 0x45 }) })
+  h:assert_eq({ requests(buzz, 2), buzz_result.ranges.haptic_intensity }, { { { 0x1a, 0, 0, 0 } }, 60 },
+    "haptics read their configuration with fn 1")
+  reset(buzz, { frame(2, 0x2a, { 0x03, 80, 0x45 }) })
+  buzz_callbacks.set_range(buzz, "haptic_intensity", 80)
+  h:assert_eq(requests(buzz, 2), { { 0x2a, 0x03, 80, 0 } }, "an intensity write keeps the flags")
+  reset(buzz, { frame(2, 0x2a, { 0x02, 80, 0x45 }) })
+  buzz_callbacks.set_boolean(buzz, "haptics", false)
+  h:assert_eq(requests(buzz, 2), { { 0x2a, 0x02, 80, 0 } }, "disabling haptics keeps power saving and the intensity")
+  reset(buzz, { frame(2, 0x2a, { 0x02, 80, 0x45 }) })
+  h:assert(fails(buzz_callbacks.set_range, buzz, "haptic_intensity", 20), "a kept intensity fails the write")
+
+  local force, force_result, force_callbacks = open({ 0x19c0 }, { frame(2, 0x0a, { 1 }),
+    frame(2, 0x1a, { 0x00, 0x01, 0x01, 0x00, 0x02, 0x00, 0x00, 0x80 }), frame(2, 0x2a, { 0x01, 0x40 }) })
+  h:assert_eq(requests(force, 2), { { 0x0a, 0, 0, 0 }, { 0x1a, 0, 0, 0 }, { 0x2a, 0, 0, 0 } },
+    "the force button reads its count, its info and its threshold")
+  local threshold = control(force_result, "ranges", "force_threshold_0")
+  h:assert_eq({ threshold.min, threshold.max, force_result.ranges.force_threshold_0 }, { 128, 512, 320 },
+    "the threshold range is the button's own")
+  reset(force, { frame(2, 0x3a, {}), frame(2, 0x2a, { 0x02, 0x00 }) })
+  force_callbacks.set_range(force, "force_threshold_0", 900)
+  h:assert_eq(requests(force, 2), { { 0x3a, 0, 0x02, 0x00 }, { 0x2a, 0, 0, 0 } },
+    "a threshold is clamped to the button's range, written and read back")
+  local _, stiff = open({ 0x19c0 }, { frame(2, 0x0a, { 1 }),
+    frame(2, 0x1a, { 0x00, 0x00, 0x01, 0x00, 0x02, 0x00, 0x00, 0x80 }), frame(2, 0x2a, { 0x01, 0x00 }) })
+  h:assert(control(stiff, "ranges", "force_threshold_0").read_only, "a button without the changeable bit is read-only")
+
+  local mixed, mixed_result = open({ 0x2150, 0x4220 }, { wire_frame(0x11, 0xff, 0xff, 2, { 0x1a, 0x07 }),
+    frame(3, 0x0a, { 0 }) })
+  h:assert(mixed_result.ok and control(mixed_result, "booleans", "caps_lock") ~= nil
+    and control(mixed_result, "booleans", "thumbwheel_invert") == nil,
+    "a setting the device refuses is left out and the others stay")
+  h:assert_eq(#requests(mixed, 3), 1, "the next setting is still read")
+  local quiet_status = plugin().read_status({})
+  h:assert_eq({ quiet_status.ranges, quiet_status.choices }, { nil, nil }, "a device without settings reports none")
+  log = original_log
+end
+
 return function(h)
   lighting_power_tests(h)
   receiver_pairing_tests(h)
@@ -1635,6 +2027,8 @@ return function(h)
   hidpp10_child_tests(h)
   bolt_tests(h, report)
   bolt_session_tests(h, report)
+  mx_settings_tests(h)
+  collectgarbage()
 
   local dev = h:open({ reads = {
     report(0x10, 0xff, 0x00, 0x0a, { 2 }),             -- ROOT -> FEATURE_SET index
@@ -2749,9 +3143,9 @@ return function(h)
 
   g560:clear()
   g560:queue_read(report(0x11, 0xff, 0x09, 0x1a, {}))
-  g560:set_range("subwoofer_volume", 101)
+  g560:set_range("bass_tone", 101)
   h:assert_eq(g560:writes()[1].data, { 0x11, 0xff, 0x09, 0x1a, 100, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
-    "G560 subwoofer volume uses BASS_TONE and clamps to 100")
+    "G560 bass_tone uses BASS_TONE and clamps to 100")
 
   g560:clear()
   g560:queue_read(report(0x11, 0xff, 0x08, 0x2a, {}))
