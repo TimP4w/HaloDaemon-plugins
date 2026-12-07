@@ -222,7 +222,7 @@ Each device needs `vendor`, `model`, and exactly one nested `match` entry.
 
 | Match | Main fields |
 |---|---|
-| `hid` | `vid`, `pid` or `pids`; optional `usage_page`, `usage`, `interface`, `max_bytes_per_sec` |
+| `hid` | `vid`, `pid` or `pids`; optional `usage_page`, `usage`, `interface`, `max_bytes_per_sec`, `event_report_ids` |
 | `usb` | `vid` and `pid` (or `pids`); optional `interface` (default `0`), `serial`, `max_bytes_per_sec` |
 | `smbus` | `bus`, `addresses`; optional `extra_addresses`, `pre_scan`, `probe`, `pci_match`, `max_bytes_per_sec` |
 | `command` | Exact executable name |
@@ -234,9 +234,24 @@ Do not combine `any: true` with VID/PID fields.
 
 A `hid` match without `pid`/`pids` matches every product of that `vid`,
 narrowed by `usage_page`/`usage` when given. A node whose OS reports a zero
-usage page or usage passes that filter. Devices are tried in declaration order
-and the first matching entry wins, so list specific product IDs before a
-vendor-wide entry. Catalog recommendations use only entries with product IDs.
+usage page or usage passes that filter. Catalog recommendations use only
+entries with product IDs.
+
+A node goes to the entry that names its product ID before any vendor-wide
+entry, across all enabled plugins and regardless of load or declaration order;
+among entries of the same kind, plugins are tried in load order and a plugin's
+entries in declaration order. When several HID collections of one device match,
+the collection matched by an entry naming the product ID is the one opened. A
+plugin that rejected the node with `{ ok = false, retry = false }` is skipped
+and the node goes to the next matching plugin. `dev.match.vendor_wide` tells the
+plugin which kind of entry matched.
+
+`event_report_ids` lists the input report IDs (the first byte of each report)
+the plugin receives. Every other input report on that node is dropped before it
+reaches `event()`, any read method, or the log, and `get_input_report` refuses
+other IDs. Declare it whenever the node can also carry user input, such as a
+Bluetooth keyboard whose single node carries both typing and vendor reports.
+Without it, every input report reaches the plugin. An empty list is rejected.
 
 SMBus `bus` is `chipset` or `gpu`. `probe` is `quick`, `read_byte`, or `none`.
 A GPU match also needs at least one `pci_match` entry.
