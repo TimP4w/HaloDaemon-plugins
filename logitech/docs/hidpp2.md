@@ -105,7 +105,7 @@ Any other value is logged once and no type is returned, so the manifest type sta
 |----------|-----------|--------|-------|
 | getStatus (`0x10`) | `11 dd fi 11 ··` | none | reply `[level, coarse level, status, …]`: byte 0 = percent (zero uses the coarse level in byte 1); byte 2 status: `0` discharging, `1` charging, `2` charging nearly full, `3` full, `4` slow charging, `5`–`7` battery errors |
 
-Status `0` is published as discharging, `1`–`4` as charging (the daemon has no full state), `5` and above as unknown; a status above `7`, or a zero percent with a coarse level other than `1`/`2`/`4`/`8`, is logged once.
+Status `0` is published as discharging, `1`, `2` and `4` as charging, `3` as full, `5`–`7` as unknown; a status above `7`, or a zero percent with a coarse level other than `1`/`2`/`4`/`8`, is logged once.
 
 ### ADC_MEASUREMENT (`0x1F20`) / BATTERY_VOLTAGE (`0x1001`) - cell voltage
 
@@ -121,10 +121,10 @@ Flags, as decoded by the kernel's `hid-logitech-hidpp`:
 |---------|-------|------------------|
 | BATTERY_VOLTAGE | bit 7 clear | discharging |
 | BATTERY_VOLTAGE | bit 7 set, bits 0–2 = `0` (bits 3/4 fast/slow) | charging |
-| BATTERY_VOLTAGE | bit 7 set, bits 0–2 = `1` (charge complete) | charging |
+| BATTERY_VOLTAGE | bit 7 set, bits 0–2 = `1` (charge complete) | full |
 | BATTERY_VOLTAGE | bit 7 set, bits 0–2 = `2` (charge fault) or `3`–`7` | unknown |
 | ADC_MEASUREMENT | bit 0 clear | no reading (headset not linked) |
-| ADC_MEASUREMENT | `0x01` / `0x03` / `0x07` | discharging / charging / charging (complete) |
+| ADC_MEASUREMENT | `0x01` / `0x03` / `0x07` | discharging / charging / full (charge complete) |
 | ADC_MEASUREMENT | any other value | unknown |
 
 `voltage_percent` maps mV → 0–100% by piecewise-linear interpolation over Solaar's discharge curve, rounded to the nearest percent. A `0` mV reading means the headset is **asleep** (dongle on, earcups off); the same condition makes SIDETONE/EQUALIZER reads return `logitech_internal` (`0x05`); all are treated as "not yet available" and the 30 s battery poll retries. The two voltage features share this exact reply layout.

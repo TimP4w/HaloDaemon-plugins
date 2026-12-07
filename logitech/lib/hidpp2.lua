@@ -436,8 +436,10 @@ local function voltage_percent(mv)
 end
 
 local UNIFIED_LEVELS = { [8] = 100, [4] = 50, [2] = 20, [1] = 5 }
-local ADC_STATUS = { [0x01] = "discharging", [0x03] = "charging", [0x07] = "charging" }
-local VOLTAGE_CHARGE_STATUS = { [0] = "charging", [1] = "charging", [2] = "unknown" }
+local UNIFIED_STATUS = { [0] = "discharging", [1] = "charging", [2] = "charging", [3] = "full",
+  [4] = "charging", [5] = "unknown", [6] = "unknown", [7] = "unknown" }
+local ADC_STATUS = { [0x01] = "discharging", [0x03] = "charging", [0x07] = "full" }
+local VOLTAGE_CHARGE_STATUS = { [0] = "charging", [1] = "full", [2] = "unknown" }
 
 local function battery_reading(dev)
   local state = dev.hidpp
@@ -454,8 +456,8 @@ local function battery_reading(dev)
         if not level then unknown_value(dev, "battery level", coarse); level = 0 end
       end
       local status = reply:byte(3) or 0
-      if status > 7 then unknown_value(dev, "battery status", status) end
-      return math.min(level, 100), status > 4 and "unknown" or (status > 0 and "charging" or "discharging")
+      if not UNIFIED_STATUS[status] then unknown_value(dev, "battery status", status) end
+      return math.min(level, 100), UNIFIED_STATUS[status] or "unknown"
     end
   end
   index = features[ADC_MEASUREMENT] or features[BATTERY_VOLTAGE]

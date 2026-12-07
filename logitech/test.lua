@@ -567,7 +567,7 @@ local function lighting_power_tests(h)
 end
 
 local function feature_decode_tests(h, report)
-  for status, expected in pairs({ [0] = "discharging", [1] = "charging", [2] = "charging", [3] = "charging",
+  for status, expected in pairs({ [0] = "discharging", [1] = "charging", [2] = "charging", [3] = "full",
       [4] = "charging", [5] = "unknown", [6] = "unknown", [7] = "unknown" }) do
     local unified = h:open({ reads = {
       report(0x10, 0xff, 0, 0x0a, { 2 }),
@@ -1233,11 +1233,11 @@ return function(h)
   h:assert_eq(voltage_battery(0x1f20, 1)[1].status, "discharging", "ADC discharging bit is decoded")
   h:assert_eq(#voltage_battery(0x1f20, 0), 0, "invalid ADC measurement does not publish a battery")
   for flags, expected in pairs({ [0x00] = "discharging", [0x80] = "charging", [0x88] = "charging",
-      [0x90] = "charging", [0x81] = "charging", [0x82] = "unknown", [0x83] = "unknown", [0x87] = "unknown" }) do
+      [0x90] = "charging", [0x81] = "full", [0x82] = "unknown", [0x83] = "unknown", [0x87] = "unknown" }) do
     h:assert_eq(voltage_battery(0x1001, flags)[1].status, expected,
       string.format("battery voltage flags 0x%02x are %s", flags, expected))
   end
-  for flags, expected in pairs({ [0x07] = "charging", [0x0f] = "unknown", [0x05] = "unknown" }) do
+  for flags, expected in pairs({ [0x07] = "full", [0x0f] = "unknown", [0x05] = "unknown" }) do
     h:assert_eq(voltage_battery(0x1f20, flags)[1].status, expected,
       string.format("ADC flags 0x%02x are %s", flags, expected))
   end
