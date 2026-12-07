@@ -55,6 +55,11 @@ devices:
     # sharing this receiver: unpaced per-key frames stall the receiver.
     match: { hid: { vid: 0x046d, pids: [0xc539, 0xc53a, 0xc53d, 0xc53f, 0xc541, 0xc545, 0xc547, 0xc54d], interface: 2, usage_page: 0xff00, usage: 1, max_bytes_per_sec: 4000 } }
   - vendor: Logitech
+    model: Logi Bolt Receiver
+    type: dongle
+    capabilities: [pairing]
+    match: { hid: { vid: 0x046d, pid: 0xc548, usage_page: 0xff00, usage: 1, max_bytes_per_sec: 4000 } }
+  - vendor: Logitech
     model: PRO X Wireless
     type: headset
     match: { hid: { vid: 0x046d, pid: 0x0aba, interface: 3, usage_page: 0xff43, usage: 0x0202 } }

@@ -1,6 +1,7 @@
 # HID++ 1.0 - register protocol
 
-The older, **register-based** half of [HID++](protocol.md). A flat address space of 9-bit *registers* read/written with sub-IDs `0x80`–`0x83`. Used by every Unifying/Lightspeed receiver for pairing, device lists, and connection notifications, and by older paired devices for everything (§4). Modern feature-based devices use [HID++ 2.0](hidpp2.md) instead.
+The older, **register-based** half of [HID++](protocol.md). A flat address space of 9-bit *registers* read/written with sub-IDs `0x80`–`0x83`. Used by every receiver for pairing, device lists, and connection notifications, and by older paired devices for everything (§4). Modern feature-based devices use [HID++ 2.0](hidpp2.md) instead. The Bolt receiver's own registers and pairing flow are in [bolt.md](bolt.md).
+
 
 Code: [`lib/hidpp1.lua`](../lib/hidpp1.lua) holds register access and paired-child enumeration; receiver initialization, pairing, the notification handling and HID++ 1.0 devices live in [`lib/hidpp2.lua`](../lib/hidpp2.lua). See [protocol.md](protocol.md) for the shared frame format.
 
@@ -10,7 +11,7 @@ Code: [`lib/hidpp1.lua`](../lib/hidpp1.lua) holds register access and paired-chi
 
 ## Packet shape
 
-A register access is a **short (7-byte) report** (`packet`, see [protocol.md](protocol.md) for the report sizes):
+A register access is a **short (7-byte) report** (`packet`, see [protocol.md](protocol.md) for the report sizes), except a long-register write (sub-ID `0x82`), which is a long report carrying 16 param bytes:
 
 ```
 byte 0    0x10                report ID (HIDPP_SHORT)
@@ -26,13 +27,13 @@ A short register request's *reply* mirrors the reply payload size, not the reque
 
 ## 1. Register access
 
-Sub-ID encodes direction and register bit 9 (`read` / `write`). For register `R`: `sub_id = base | ((R >> 8) & 0x02)`, address = `R & 0xFF`, params padded to 3 bytes, **short report**.
+Sub-ID encodes direction and register bit 9 (`read` / `write`). For register `R`: `sub_id = base | ((R >> 8) & 0x02)`, address = `R & 0xFF`. Every request is a short report with params padded to 3 bytes, except the long-register write.
 
 | Op | Sub-ID base | Bytes sent | Notes |
 |----|-------------|-----------|-------|
 | Write, reg bit9=0 | `0x80` | `10 dd 80 <addr> p0 p1 p2` | acknowledged by a reply with the same sub-ID and address, or a `0x8F` error |
 | Read,  reg bit9=0 | `0x81` | `10 dd 81 <addr> p0 p1 p2` | awaits reply |
-| Write, reg bit9=1 | `0x82` | `10 dd 82 <addr> p0 p1 p2` | |
+| Write, reg bit9=1 | `0x82` | `11 dd 82 <addr> p0 … p15` | long report; acknowledged like a short write |
 | Read,  reg bit9=1 | `0x83` | `10 dd 83 <addr> p0 p1 p2` | |
 
 Registers (`v1/mod.rs`):
@@ -43,6 +44,7 @@ Registers (`v1/mod.rs`):
 | `0x0002` | device count | write `[0x02]` → receiver announces every paired slot with a `0x41`; read → paired count in reply **byte 1** |
 | `0x02B5` | `REG_RECEIVER_INFO` | sub-param `INFO_RECEIVER 0x03` → receiver serial in bytes 2–5, pairing-slot count in byte 7; pairing records `INFO_PAIRING 0x20` / `INFO_EXTENDED_PAIRING 0x30` / `INFO_DEVICE_NAME 0x40`, each `+ devnum − 1` |
 | `0x00B2` | `REG_RECEIVER_PAIRING` | open/close the pairing lock and unpair a slot (Unifying-style); see §2 |
+| `0x00C0`, `0x02C1` | Bolt discovery, Bolt pairing | Bolt receiver only; see [bolt.md](bolt.md) |
 | `0x0007`, `0x000D` | battery status, battery charge | read from a paired HID++ 1.0 device; see §4 |
 | `0x00F1` | firmware info | param `0x01`/`0x02` = firmware major.minor / build, `0x03` = bootloader (not used) |
 
@@ -56,12 +58,12 @@ All addressed to the receiver itself (`devnum = 0xFF`).
 
 ### Receiver families
 
-[`lib/receivers.lua`](../lib/receivers.lua) lists the receivers by USB product ID, each with its family name and the receiver protocol it speaks. Every listed family uses the Unifying register protocol described here: Unifying (`C52B`, `C532`), Nano (`C518`, `C51A`, `C51B`, `C521`, `C525`, `C526`, `C52E`, `C52F`, `C531`, `C534`, `C535`, `C537`, and `C53E`, the Spotlight presenter's receiver) and LIGHTSPEED (`C539`, `C53A`, `C53D`, `C53F`, `C541`, `C545`, `C547`, `C54D`). The C534 Nano receiver pairs two devices, the others six. Each listed product ID has a receiver entry in `plugin.yaml` ahead of the vendor-wide entries. A receiver that is not listed answers the HID++ 2.0 ROOT probe of a vendor-wide entry with a HID++ 1.0 error and is declined (see [protocol.md](protocol.md)).
+[`lib/receivers.lua`](../lib/receivers.lua) lists the receivers by USB product ID, each with its family name and the receiver protocol it speaks. The Bolt receiver (`C548`) speaks the Bolt protocol of [bolt.md](bolt.md); every other listed family uses the Unifying register protocol described here: Unifying (`C52B`, `C532`), Nano (`C518`, `C51A`, `C51B`, `C521`, `C525`, `C526`, `C52E`, `C52F`, `C531`, `C534`, `C535`, `C537`, and `C53E`, the Spotlight presenter's receiver) and LIGHTSPEED (`C539`, `C53A`, `C53D`, `C53F`, `C541`, `C545`, `C547`, `C54D`). The C534 Nano receiver pairs two devices, the others six. Each listed product ID has a receiver entry in `plugin.yaml` ahead of the vendor-wide entries. A receiver that is not listed answers the HID++ 2.0 ROOT probe of a vendor-wide entry with a HID++ 1.0 error and is declined (see [protocol.md](protocol.md)).
 
 ### Receiver initialization
 
 1. Read the notification flags; write them back with wireless and software-present added, unless both are already set. The receiver sends `0x41` announcements only while the wireless flag is on.
-2. Read `0x02B5` selector `0x03` for the pairing-slot count.
+2. Read `0x02B5` selector `0x03` for the pairing-slot count (not on Bolt, which always has six).
 3. Write `0x0002 [02 00 00]`. The receiver answers with one `0x41` per paired slot (§3), then acknowledges the write. Initialization collects the announcements itself, recording each slot's link state, until the acknowledgement (or its `0x8F` error) arrives or the line stays quiet for the normal request budget ([protocol.md](protocol.md)). Other reports read meanwhile are deferred to `event`; an announcement that arrives after the acknowledgement takes the normal `0x41` path.
 
 ### Device count

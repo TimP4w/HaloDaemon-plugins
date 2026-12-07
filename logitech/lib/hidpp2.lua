@@ -225,6 +225,10 @@ local hidpp1 = hidpp1_factory({
   bytes = bytes, packet = packet, send = send, dispatch = dispatch,
 })
 local v1_read, v1_write = hidpp1.read, hidpp1.write
+local bolt = halod.require("lib.bolt")({
+  bytes = bytes, packet = packet, send = send, dispatch = dispatch,
+  read = v1_read, write = v1_write, hidpp_error = hidpp_error,
+})
 
 local RECEIVERS = {}
 for _, family in ipairs(halod.require("lib.receivers")) do
@@ -399,7 +403,9 @@ local function branded(reported)
 end
 
 local function receiver_children(dev)
-  return hidpp1.receiver_children(dev, branded, function(kind) return paired_device_type(dev, kind) end)
+  local function device_type(kind) return paired_device_type(dev, kind) end
+  if dev.receiver and dev.receiver.protocol == "bolt" then return bolt.children(dev, branded, device_type) end
+  return hidpp1.receiver_children(dev, branded, device_type)
 end
 
 local function announce_slots(dev)
@@ -878,8 +884,9 @@ local function describe_device(dev)
     local f0, f1, f2 = 0, 0, 0
     if ok then f0, f1, f2 = flags:byte(1) or 0, flags:byte(2) or 0, flags:byte(3) or 0 end
     if (f1 & 0x09) ~= 0x09 then v1_write(dev, DIRECT, 0x0000, bytes(f0, f1 | 0x09, f2), true) end
-    dev.receiver = { name = dev.receiver.name,
-      max_slots = receiver_capacity(dev) or dev.receiver.max_slots }
+    local family = dev.receiver
+    dev.receiver = { name = family.name, protocol = family.protocol,
+      max_slots = family.protocol ~= "bolt" and receiver_capacity(dev) or family.max_slots }
     dev.slot_online = {}
     pcall(announce_slots, dev)
     return { ok = true, model = dev.receiver.name, device_type = "dongle", capabilities = { "pairing" } }
@@ -1193,6 +1200,16 @@ local function setting_changed(dev, report)
   end
 end
 
+local BOLT_NOTIFICATIONS = { [0x4d] = true, [0x4f] = true, [0x53] = true, [0x54] = true }
+
+local function bolt_receiver(dev)
+  return dev.receiver ~= nil and dev.receiver.protocol == "bolt"
+end
+
+local function paired_type(dev)
+  return function(kind) return paired_device_type(dev, kind) end
+end
+
 callbacks = {
   event_source = function(event)
     local report = event.report
@@ -1202,6 +1219,7 @@ callbacks = {
     -- not a HID++ 2.0 software id. Route receiver lifecycle notifications
     -- before applying the reply filter or the lock-open event gets dropped.
     if sub == 0x4a or sub == 0x41 then return 0 end
+    if report:byte(2) == DIRECT and BOLT_NOTIFICATIONS[sub] then return 0 end
     -- Replies/ACKs carry our non-zero software-id nibble. They are not input
     -- notifications and must not queue behind animation frames.
     if sub >= 0x80 or (report:byte(4) & 0x0f) == SW_ID then return false end
@@ -1221,17 +1239,23 @@ callbacks = {
   end,
   start_pairing = function(dev, timeout_secs)
     if not dev.receiver then error("pairing is receiver-only") end
+    if bolt_receiver(dev) then return bolt.start(dev, timeout_secs) end
     pairing_command(dev, bytes(0x01, 0, math.min(255, timeout_secs)))
     dev.pairing_state, dev.pairing_error, dev.pairing_linked = "listening", nil, nil
   end,
   stop_pairing = function(dev)
     if not dev.receiver then error("pairing is receiver-only") end
+    if bolt_receiver(dev) then return bolt.stop(dev) end
     v1_write(dev, DIRECT, 0x00b2, bytes(0x02, 0, 0))
     dev.pairing_state, dev.pairing_error = "idle", nil
   end,
+  pair_candidate = function(dev, id)
+    if not bolt_receiver(dev) then error("this receiver pairs whichever device announces itself") end
+    bolt.pick(dev, id)
+  end,
   unpair = function(dev, slot)
     if not dev.receiver then error("pairing is receiver-only") end
-    pairing_command(dev, bytes(0x03, slot))
+    if bolt_receiver(dev) then bolt.unpair(dev, slot) else pairing_command(dev, bytes(0x03, slot)) end
     dev.pairing_state = "idle"
     if dev.slot_online then dev.slot_online[slot] = nil end
     if dev.pairing_children then
@@ -1244,14 +1268,15 @@ callbacks = {
   end,
   pairing_status = function(dev)
     if not dev.receiver then error("pairing is receiver-only") end
+    if bolt_receiver(dev) then bolt.expire(dev) end
     local children = dev.pairing_children or {}
     local slots = {}
     for _, child in ipairs(children) do
       slots[#slots + 1] = { slot = child.index, device_id = child.id, name = child.name,
         connected = dev.slot_online ~= nil and dev.slot_online[child.index] == true }
     end
-    return { state = dev.pairing_state or "idle", error = dev.pairing_error,
-      max_slots = dev.receiver.max_slots, slots = slots }
+    return bolt.status(dev, { state = dev.pairing_state or "idle", error = dev.pairing_error,
+      max_slots = dev.receiver.max_slots, slots = slots })
   end,
   initialize = function(dev)
     local long_only = long_only_collection(dev.match)
@@ -1299,6 +1324,11 @@ callbacks = {
   event = function(dev, event)
     if event.transport ~= "hid" then return nil end
     local report_devnum, sub = event.report:byte(2), event.report:byte(3)
+    if bolt_receiver(dev) then
+      local outcome = bolt.expire(dev) or nil
+      outcome = bolt.event(dev, event.report, branded, paired_type(dev)) or outcome
+      if outcome then return outcome end
+    end
     if dev.receiver then
       if sub == 0x4a then
         local open = ((event.report:byte(4) or 0) & 0x01) ~= 0

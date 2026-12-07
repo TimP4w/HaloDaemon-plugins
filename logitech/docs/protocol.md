@@ -10,10 +10,10 @@ Logitech's proprietary protocol layered on USB HID: this page documents the shar
 
 Two distinct generations coexist over one shared wire frame:
 
-- **[HID++ 1.0](hidpp1.md)**: register-based, read/write a 9-bit register address. Used by the Unifying/Lightspeed receiver for pairing, device lists, and connect/disconnect notifications, and by older paired devices.
+- **[HID++ 1.0](hidpp1.md)**: register-based, read/write a 9-bit register address. Used by the Unifying, Lightspeed and [Bolt](bolt.md) receivers for pairing, device lists, and connect/disconnect notifications, and by older paired devices.
 - **[HID++ 2.0](hidpp2.md)**: feature-enumerated, a device exposes a table of *features* (16-bit codes) whose runtime *indices* are discovered via the ROOT feature before any call. Used by modern mice, keyboards and headsets.
 
-The generation-specific register and feature tables live in their own pages above. [`lib/hidpp2.lua`](../lib/hidpp2.lua) holds the framing, the request path and the HID++ 2.0 features; [`lib/hidpp1.lua`](../lib/hidpp1.lua) holds the receiver register access; [`main.lua`](../main.lua) joins the two.
+The generation-specific register and feature tables live in their own pages above. [`lib/hidpp2.lua`](../lib/hidpp2.lua) holds the framing, the request path and the HID++ 2.0 features; [`lib/hidpp1.lua`](../lib/hidpp1.lua) holds the receiver register access; [`lib/bolt.lua`](../lib/bolt.lua) holds the Bolt receiver; [`main.lua`](../main.lua) joins the two.
 
 ---
 
@@ -135,6 +135,7 @@ Used by [HID++ 2.0](hidpp2.md) ONBOARD_PROFILES sector writes (`crc16` in [`lib/
 Reports that no request claims reach `event_source`, which routes them before `event` runs:
 
 - **`0x41` and `0x4A`** (receiver connection and pairing-lock notifications) go to the receiver root, whatever their device number. Their byte 3 is data, not a software ID.
+- **`0x4D`, `0x4F`, `0x53` and `0x54` from device number `0xFF`** (the [Bolt](bolt.md) passkey, discovery and pairing notifications) go to the receiver root before the software-ID check: their byte 3 is data too.
 - **Software ID `0x0A`** in byte 3 marks a late reply to one of the plugin's own requests; it is dropped. HID++ 1.0 register replies and both error classes (sub-ID `0x80` and above) are dropped too.
 - **Any other software ID** is another HID++ application's traffic (software ID 1 is the kernel's `hid-logitech-hidpp`). It reaches `event`, where it only triggers the setting re-read below; nothing else handles it. Device notifications carry software ID 0.
 - **Device numbers `1..=6`** go to the receiver child in that slot; everything else goes to the device that read it.

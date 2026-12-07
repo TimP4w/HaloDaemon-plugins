@@ -1030,7 +1030,7 @@ local function catch_all_tests(h)
     "a node whose replies come back for a receiver slot is not a direct device")
   h:assert_eq(#dj_child.transport.deferred, 3, "replies for another device number are only deferred")
 
-  local receiver_like = node({ pid = 0xc548, usage_page = 0xff00, usage = 1 }, {
+  local receiver_like = node({ pid = 0xc0df, usage_page = 0xff00, usage = 1 }, {
     wire_frame(0x10, 0xff, 0x8f, 0x00, { 0x0a, 0x01 }),
   })
   final_rejection(callbacks.initialize(receiver_like),
@@ -1066,7 +1066,8 @@ local function catch_all_tests(h)
     "an unknown product gets every capability its features imply")
 
   for _, family in ipairs(halod.require("lib.receivers")) do
-    h:assert_eq(family.protocol, "unifying", family.name .. " speaks the Unifying register protocol")
+    h:assert(family.protocol == "unifying" or family.protocol == "bolt",
+      family.name .. " names a receiver protocol the plugin speaks")
     for _, pid in ipairs(family.pids) do
       local rx = node({ pid = pid, usage_page = 0xff00, usage = 1 },
         { wire_frame(0x10, 0xff, 0x81, 0x00, { 0, 0x09, 0 }) })
@@ -1396,6 +1397,227 @@ local function hidpp10_child_tests(h)
   log = original_log
 end
 
+local function bolt_tests(h, report)
+  local callbacks = halod.require("lib.hidpp2")(halod.require("lib.hidpp1"))
+  local original_log = log
+  log = function() end
+  local function bolt(replies)
+    return { match = { pid = 0xc548 }, transport = fake_transport(replies),
+      receiver = { name = "Logi Bolt Receiver", protocol = "bolt", max_slots = 6 } }
+  end
+  local function info(sub, data)
+    local out = { sub }
+    for _, b in ipairs(data) do out[#out + 1] = b end
+    return wire_frame(0x11, 0xff, 0x83, 0xb5, out)
+  end
+  local function chars(text) return { text:byte(1, -1) } end
+  local EMPTY = wire_frame(0x10, 0xff, 0x8f, 0x83, { 0xb5, 0x02 })
+  local listed = bolt({
+    EMPTY,
+    info(0x52, { 0x42, 0x0b, 0x40, 0x12, 0x34, 0x56, 0x78 }),
+    info(0x62, joined({ 0x01, 14 }, chars("MX Anywhere 3"))),
+    info(0x62, joined({ 0x02 }, chars("S"))),
+    info(0x53, { 0x01, 0x34, 0x12, 0, 0, 0, 0 }),
+    info(0x63, joined({ 0x01, 4 }, chars("Keys"))),
+    info(0x54, { 0x02, 0x0b, 0x40, 0x12, 0x34, 0x56, 0x78 }),
+    info(0x64, joined({ 0x01, 13 }, chars("MX Anywhere 3"))),
+    EMPTY, EMPTY,
+  })
+  local children = callbacks.enumerate_controllers(listed)
+  local summary = {}
+  for _, c in ipairs(children) do
+    summary[#summary + 1] = { c.index, c.id, c.name, c.device_type, c.serial, c.extra.wpid }
+  end
+  h:assert_eq(summary, {
+    { 4, "logitech-12345678", "Logitech MX Anywhere 3", "mouse", "12345678", 0x400b },
+    { 3, "logitech_1234_3", "Logitech Keys", "keyboard", nil, 0x1234 },
+  }, "Bolt slots are read 1-6, empty slots skipped, a zero unit ID unidentified, a re-paired unit folded to its online slot")
+  local requested = {}
+  for _, w in ipairs(listed.transport.written) do requested[#requested + 1] = string.format("%02x%02x", w[5], w[6]) end
+  h:assert_eq(requested, { "5100", "5200", "6201", "6202", "5300", "6301", "5400", "6401", "5500", "5600" },
+    "each slot's record is read before its codename, the second name chunk only for a long name")
+  h:assert_eq(listed.transport.written[2], { 0x10, 0xff, 0x83, 0xb5, 0x52, 0, 0 }, "a slot record read is a short request")
+  h:assert_eq({ listed.slot_online[2], listed.slot_online[3], listed.slot_online[4] }, { false, true, true },
+    "a slot never announced takes its link state from its pairing record")
+
+  local unpaired = bolt({ wire_frame(0x11, 0xff, 0x82, 0xc1, {}) })
+  unpaired.pairing_children = { { index = 2, id = "logitech-12345678", name = "Logitech MX Anywhere 3S" } }
+  callbacks.unpair(unpaired, 2)
+  h:assert_eq(unpaired.transport.written[1], joined({ 0x11, 0xff, 0x82, 0xc1, 0x03, 0x02 }, { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }),
+    "a Bolt unpair is a long pairing-register write naming the slot")
+  h:assert_eq(#callbacks.pairing_status(unpaired).slots, 0, "an acknowledged Bolt unpair removes the child")
+
+  local ACK_FLAGS = wire_frame(0x10, 0xff, 0x80, 0x00, {})
+  local ACK_DISCOVERY = wire_frame(0x10, 0xff, 0x80, 0xc0, {})
+  local function started()
+    local dev = bolt({ wire_frame(0x10, 0xff, 0x81, 0x00, { 0x00, 0x01, 0x00 }), ACK_FLAGS, ACK_DISCOVERY })
+    callbacks.start_pairing(dev, 30)
+    dev.transport.written = {}
+    return dev
+  end
+  local function event(dev, frame) return callbacks.event(dev, { transport = "hid", report = frame }) end
+
+  local clock, real_clock = 0, halod.monotonic_ms
+  halod.monotonic_ms = function() return clock end
+  local expiring = started()
+  clock = 89999
+  h:assert_eq(callbacks.pairing_status(expiring).state, "discovering", "a session runs for 90 seconds")
+  expiring.transport.replies = { ACK_DISCOVERY, ACK_FLAGS }
+  clock = 90000
+  local expired = callbacks.pairing_status(expiring)
+  h:assert_eq({ expired.state, expired.error }, { "error", "pairing timed out" }, "a session left for 90 seconds times out")
+  h:assert_eq(expiring.transport.written, { { 0x10, 0xff, 0x80, 0xc0, 30, 0x02, 0 }, { 0x10, 0xff, 0x80, 0x00, 0x00, 0x01, 0x00 } },
+    "a timed-out discovery is cancelled and the original notification flags restored")
+  local evented = started()
+  clock = 180000
+  h:assert(event(evented, wire_frame(0x11, 0xff, 0x4f, 0x01, {})).state_changed, "an event after the deadline reports the timeout")
+  h:assert_eq(evented.pairing_state, "error", "an event after the deadline ends the session")
+  halod.monotonic_ms = real_clock
+
+  local failing = started()
+  failing.transport.replies = { ACK_DISCOVERY, ACK_FLAGS }
+  local failed = event(failing, wire_frame(0x11, 0xff, 0x53, 0x00, { 0x01 }))
+  h:assert(failed.state_changed, "a discovery error refreshes the status")
+  h:assert_eq(callbacks.pairing_status(failing).error, "the device did not answer in time", "a discovery error is reported")
+  h:assert_eq(#failing.transport.written, 2, "a discovery error cancels discovery and restores the flags")
+
+  local refused = bolt({ wire_frame(0x10, 0xff, 0x81, 0x00, { 0x00, 0x01, 0x00 }), ACK_FLAGS,
+    wire_frame(0x10, 0xff, 0x8f, 0x80, { 0xc0, 0x07 }), ACK_DISCOVERY, ACK_FLAGS })
+  h:assert(not pcall(callbacks.start_pairing, refused, 120), "a refused discovery fails to start")
+  h:assert_eq(refused.transport.written[3], { 0x10, 0xff, 0x80, 0xc0, 60, 0x01, 0 }, "the discovery window is capped at 60 seconds")
+  h:assert_eq(refused.transport.written[5], { 0x10, 0xff, 0x80, 0x00, 0x00, 0x01, 0x00 },
+    "a refused discovery restores the original notification flags")
+  h:assert_eq(callbacks.pairing_status(refused).state, "error", "a refused discovery reports an error")
+  log = original_log
+end
+
+local function bolt_session_tests(h, report)
+  local function event_frame(sub, address, data) return report(0x11, 0xff, sub, address, data) end
+  local function chars(text) return { text:byte(1, -1) } end
+  local function details(counter, kind, auth, address)
+    return event_frame(0x4f, counter & 0xff, joined({ counter >> 8, 0x00, 0x00, kind, 0xcd, 0xab }, address, { 0, 0, auth }))
+  end
+  local function name(counter, text)
+    return event_frame(0x4f, counter & 0xff, joined({ counter >> 8, 0x01, #text }, chars(text)))
+  end
+  local KEYS, MOUSE = { 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6 }, { 0xb1, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6 }
+  local function receiver()
+    local rx = h:open({ pid = 0xc548, reads = {
+      report(0x10, 0xff, 0x81, 0x00, { 0x00, 0x09, 0x00 }),
+      report(0x10, 0x01, 0x41, 0x10, { 0x02, 0x0b, 0x40 }),
+      report(0x10, 0xff, 0x80, 0x02, {}),
+    } })
+    h:assert(rx:initialize(), "a Bolt receiver initializes")
+    h:assert_eq(#rx:writes(), 2, "a Bolt receiver reads its flags and asks for announcements, nothing else")
+    rx:clear()
+    return rx
+  end
+  local function start(rx)
+    rx:queue_read(report(0x10, 0xff, 0x81, 0x00, { 0x00, 0x01, 0x00 }))
+    rx:queue_read(report(0x10, 0xff, 0x80, 0x00, {}))
+    rx:queue_read(report(0x10, 0xff, 0x80, 0xc0, {}))
+    rx:start_pairing(30)
+  end
+  local function data(rx)
+    local out = {}
+    for _, w in ipairs(rx:writes()) do out[#out + 1] = w.data end
+    return out
+  end
+  local function long(...)
+    local out = joined(...)
+    while #out < 20 do out[#out + 1] = 0 end
+    return out
+  end
+  local function pump(rx, ...)
+    for _, frame in ipairs({ ... }) do rx:queue_event(frame) end
+    local changed = false
+    for _, outcome in ipairs(rx:pump_events()) do changed = changed or outcome.state_changed end
+    return changed
+  end
+  local RESTORE = { 0x10, 0xff, 0x80, 0x00, 0x00, 0x01, 0x00 }
+
+  local rx = receiver()
+  start(rx)
+  h:assert_eq(data(rx), {
+    { 0x10, 0xff, 0x81, 0x00, 0, 0, 0 },
+    { 0x10, 0xff, 0x80, 0x00, 0x00, 0x09, 0x00 },
+    { 0x10, 0xff, 0x80, 0xc0, 30, 0x01, 0x00 },
+  }, "pairing reads the flags, adds wireless and software-present, then opens discovery")
+  local opened = rx:pairing_status()
+  h:assert_eq({ opened.state, opened.candidates }, { "discovering", nil }, "an open discovery lists nothing yet")
+  h:assert(not pump(rx, details(0x001a, 0x01, 0x01, KEYS)), "a lone details frame is no candidate")
+  h:assert(pump(rx, name(0x001a, "MX Keys S")), "the second frame of a discovered device refreshes the status")
+  h:assert(pump(rx, name(0x0207, "M650"), details(0x0207, 0x02, 0x00, MOUSE)), "frames arrive in either order")
+  h:assert(not pump(rx, details(0x0300, 0x01, 0x01, KEYS), name(0x0300, "MX Keys S")),
+    "a device discovered again is listed once")
+  h:assert_eq(rx:pairing_status().candidates, {
+    { id = "a1a2a3a4a5a6", name = "Logitech MX Keys S", kind = "keyboard" },
+    { id = "b1b2b3b4b5b6", name = "Logitech M650", kind = "mouse" },
+  }, "discovered devices become candidates")
+  rx:clear()
+  rx:queue_read(report(0x11, 0xff, 0x82, 0xc1, {}))
+  rx:pair_candidate("a1a2a3a4a5a6")
+  h:assert_eq(data(rx), { long({ 0x11, 0xff, 0x82, 0xc1, 0x01, 0x00 }, KEYS, { 0x01, 20 }) },
+    "a keyboard is paired by address with its authentication and 20 bits of entropy")
+  h:assert_eq(rx:pairing_status().candidates, nil, "a chosen candidate ends the list")
+  h:assert(pump(rx, event_frame(0x4d, 0x00, chars("123456"))), "the passkey refreshes the status")
+  local keyboard = rx:pairing_status()
+  h:assert_eq({ keyboard.state, keyboard.passkey }, { "passkey", { digits = "123456" } },
+    "a keyboard shows the digits to type")
+  rx:clear()
+  rx:queue_read(report(0x10, 0xff, 0x80, 0x00, {}))
+  rx:queue_event(event_frame(0x54, 0x02, { 0x00, 0, 0, 0, 0, 0, 0, 0x03 }))
+  local done = rx:pump_events()[1]
+  h:assert(done.state_changed and done.children_changed, "a completed pairing registers the new child")
+  h:assert_eq(data(rx), { RESTORE, { 0x10, 0xff, 0x80, 0x02, 0x02, 0, 0 } },
+    "a completed pairing restores the flags and asks for announcements")
+  local paired = rx:pairing_status()
+  h:assert_eq({ paired.state, paired.passkey }, { "paired", nil }, "the session ends paired")
+
+  local mouse = receiver()
+  start(mouse)
+  pump(mouse, details(0x0001, 0x02, 0x00, MOUSE), name(0x0001, "M650"))
+  mouse:clear()
+  mouse:queue_read(report(0x11, 0xff, 0x82, 0xc1, {}))
+  mouse:pair_candidate("b1b2b3b4b5b6")
+  h:assert_eq(data(mouse), { long({ 0x11, 0xff, 0x82, 0xc1, 0x01, 0x00 }, MOUSE, { 0x00, 10 }) },
+    "a mouse is paired with 10 bits of entropy")
+  pump(mouse, event_frame(0x4d, 0x00, joined(chars("613"), { 0, 0, 0 })))
+  h:assert_eq(mouse:pairing_status().passkey, { clicks = { "right", "left", "left", "right", "right",
+    "left", "left", "right", "left", "right" } }, "a mouse shows the passkey as ten clicks, most significant first")
+  mouse:clear()
+  mouse:queue_read(report(0x11, 0xff, 0x82, 0xc1, {}))
+  mouse:queue_read(report(0x10, 0xff, 0x80, 0x00, {}))
+  mouse:stop_pairing()
+  h:assert_eq(data(mouse), { long({ 0x11, 0xff, 0x82, 0xc1, 0x02 }), RESTORE },
+    "cancelling a pairing cancels it on the receiver and restores the flags")
+  h:assert_eq(mouse:pairing_status().state, "idle", "a cancelled pairing is idle")
+
+  local cancelled = receiver()
+  start(cancelled)
+  cancelled:clear()
+  cancelled:queue_read(report(0x10, 0xff, 0x80, 0xc0, {}))
+  cancelled:queue_read(report(0x10, 0xff, 0x80, 0x00, {}))
+  cancelled:stop_pairing()
+  h:assert_eq(data(cancelled), { { 0x10, 0xff, 0x80, 0xc0, 30, 0x02, 0x00 }, RESTORE },
+    "cancelling discovery stops it and restores the original flags")
+
+  local full = receiver()
+  start(full)
+  pump(full, details(0x0001, 0x02, 0x00, MOUSE), name(0x0001, "M650"))
+  full:clear()
+  full:queue_read(report(0x10, 0xff, 0x8f, 0x82, { 0xc1, 0x05 }))
+  full:queue_read(report(0x11, 0xff, 0x82, 0xc1, {}))
+  full:queue_read(report(0x10, 0xff, 0x80, 0x00, {}))
+  h:assert(not pcall(full.pair_candidate, full, "b1b2b3b4b5b6"), "a full receiver refuses the pairing")
+  local refused = full:pairing_status()
+  h:assert_eq({ refused.state, refused.error }, { "error", "no free pairing slot on the receiver" },
+    "a full receiver is reported")
+  local writes = data(full)
+  h:assert_eq({ writes[2], writes[3] }, { long({ 0x11, 0xff, 0x82, 0xc1, 0x02 }), RESTORE },
+    "a refused pairing is cancelled and the flags restored")
+end
+
 return function(h)
   lighting_power_tests(h)
   receiver_pairing_tests(h)
@@ -1411,6 +1633,8 @@ return function(h)
   identity_tests(h)
   generic_path_tests(h, report)
   hidpp10_child_tests(h)
+  bolt_tests(h, report)
+  bolt_session_tests(h, report)
 
   local dev = h:open({ reads = {
     report(0x10, 0xff, 0x00, 0x0a, { 2 }),             -- ROOT -> FEATURE_SET index

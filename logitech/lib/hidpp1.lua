@@ -17,7 +17,7 @@ return function(api)
   local function write(dev, devnum, reg, args, checked)
     args = args or ""
     local sub = 0x80 | ((reg >> 8) & 0x02)
-    api.send(dev, api.packet(devnum, sub, reg & 0xff, args, false))
+    api.send(dev, api.packet(devnum, sub, reg & 0xff, args, sub == 0x82))
     if checked then return api.dispatch(dev, devnum, sub, reg & 0xff) end
   end
 
