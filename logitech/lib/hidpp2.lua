@@ -42,6 +42,7 @@ local EQUALIZER = 0x8310
 local BASS_TONE = 0x8305
 local HIRES_WHEEL = 0x2121
 local K375S_FN_INVERSION = 0x40a3
+local HOSTS_INFO = 0x1815
 local BRIGHTNESS_CONTROL = 0x8040
 
 local function bytes(...) return string.char(...) end
@@ -325,11 +326,15 @@ local function voltage_percent(mv)
   for i = 1, #VOLTAGE_CURVE - 1 do
     local high, low = VOLTAGE_CURVE[i], VOLTAGE_CURVE[i + 1]
     if mv <= high[2] and mv >= low[2] then
-      return math.floor(low[1] + (high[1] - low[1]) * (mv - low[2]) / (high[2] - low[2]))
+      local span = high[2] - low[2]
+      return low[1] + ((high[1] - low[1]) * (mv - low[2]) + span // 2) // span
     end
   end
   return 0
 end
+
+local ADC_STATUS = { [0x01] = "discharging", [0x03] = "charging", [0x07] = "charging" }
+local VOLTAGE_CHARGE_STATUS = { [0] = "charging", [1] = "charging" }
 
 local function battery_reading(dev)
   local state = dev.hidpp
@@ -344,8 +349,7 @@ local function battery_reading(dev)
         level = ({ [8] = 100, [4] = 50, [2] = 20, [1] = 5 })[reply:byte(2)] or 0
       end
       local status = reply:byte(3) or 0
-      local charging = status == 1 or status == 2 or status == 4
-      return math.min(level, 100), status > 4 and "unknown" or (charging and "charging" or "discharging")
+      return math.min(level, 100), status > 4 and "unknown" or (status > 0 and "charging" or "discharging")
     end
   end
   index = features[ADC_MEASUREMENT] or features[BATTERY_VOLTAGE]
@@ -358,37 +362,40 @@ local function battery_reading(dev)
   if mv == 0 then return nil end -- headset asleep
   local flags = reply:byte(3) or 0
   if adc and (flags & 0x01) == 0 then return nil end
-  local charging = adc and (flags & 0x02) ~= 0 or not adc and (flags & 0x80) ~= 0
-  return voltage_percent(mv), charging and "charging" or "discharging"
+  local status
+  if adc then
+    status = ADC_STATUS[flags] or "unknown"
+  elseif (flags & 0x80) == 0 then
+    status = "discharging"
+  else
+    status = VOLTAGE_CHARGE_STATUS[flags & 0x07] or "unknown"
+  end
+  return voltage_percent(mv), status
 end
 
 local function dpi_list(dev, index)
-  local raw = {}
-  for chunk = 0, 15 do
-    local reply = request(dev, dev.hidpp.devnum, index, 0x10, bytes(0, 0, chunk))
-    -- HID++ returns a sensor byte before the list bytes.
-    local payload = reply:sub(2)
-    raw[#raw + 1] = payload
-    local terminated = false
-    for i = 1, #payload - 1, 2 do
-      if payload:byte(i) == 0 and payload:byte(i + 1) == 0 then terminated = true; break end
-    end
-    if terminated then break end
-  end
-  raw = table.concat(raw)
-  local out, i = {}, 1
+  local reply = request(dev, dev.hidpp.devnum, index, 0x10, bytes(0))
+  if reply:byte(1) ~= 0 then return {} end
+  local raw, values, i = reply:sub(2, 15), {}, 1
   while i + 1 <= #raw do
     local value = (raw:byte(i) << 8) | raw:byte(i + 1)
     if value == 0 then break end
-    if (value >> 13) == 7 and i + 3 <= #raw then
-      local step, last = value & 0x1fff, (raw:byte(i + 2) << 8) | raw:byte(i + 3)
-      if step == 0 or #out == 0 then break end
-      local current = out[#out] + step
-      while current <= last do out[#out + 1], current = current, current + step end
-      i = i + 4
+    if (value >> 13) == 7 then
+      local step = value & 0x1fff
+      if step == 0 or i + 3 > #raw or #values == 0 then return {} end
+      local last = (raw:byte(i + 2) << 8) | raw:byte(i + 3)
+      local current = values[#values] + step
+      if last < values[#values] then return {} end
+      while current < last do values[#values + 1], current = current, current + step end
+      values[#values + 1], i = last, i + 4
     else
-      out[#out + 1], i = value, i + 2
+      values[#values + 1], i = value, i + 2
     end
+  end
+  table.sort(values)
+  local out = {}
+  for _, value in ipairs(values) do
+    if value ~= out[#out] then out[#out + 1] = value end
   end
   return out
 end
@@ -445,7 +452,8 @@ local function report_rates(dev)
   if not index then index, ext = state.features[REPORT_RATE], false end
   if not index then return nil end
   local flags_reply = request(dev, state.devnum, index, ext and 0x10 or 0x00)
-  local current = request(dev, state.devnum, index, ext and 0x20 or 0x10):byte(1)
+  local connection = ext and bytes(state.devnum == DIRECT and 0 or 1) or nil
+  local current = request(dev, state.devnum, index, ext and 0x20 or 0x10, connection):byte(1)
   local flags = ext and (((flags_reply:byte(1) or 0) << 8) | (flags_reply:byte(2) or 0)) or (flags_reply:byte(1) or 0)
   local labels = { "8ms", "4ms", "2ms", "1ms", "500µs", "250µs", "125µs" }
   local options = {}
@@ -470,8 +478,7 @@ local function equalizer_read(dev)
   local span, raw_min, raw_max = info:byte(2) or 0, info:byte(4) or 0, info:byte(5) or 0
   local min = raw_min >= 0x80 and raw_min - 0x100 or raw_min
   local max = raw_max >= 0x80 and raw_max - 0x100 or raw_max
-  if min == 0 then min = -span end
-  if max == 0 then max = span end
+  if min == 0 and max == 0 then min, max = -span, span end
   local freqs = {}
   for start = 0, count - 1, 7 do
     local reply = feature(dev, EQUALIZER, 0x10, bytes(start))
@@ -732,8 +739,8 @@ local function describe_device(dev)
     local state = pm.refresh(dev)
     if next(state.profiles) then capability("onboard_profiles") end
   end
-  if has(features, ADJUSTABLE_DPI) then
-    local available = dpi_list(dev, features[ADJUSTABLE_DPI])
+  local available = has(features, ADJUSTABLE_DPI) and dpi_list(dev, features[ADJUSTABLE_DPI]) or {}
+  if #available > 0 then
     local current = request(dev, devnum, features[ADJUSTABLE_DPI], 0x20)
     local dpi = #current >= 3 and ((current:byte(2) << 8) | current:byte(3))
         or (#current >= 2 and ((current:byte(1) << 8) | current:byte(2))) or 0
@@ -877,8 +884,7 @@ local function describe_device(dev)
     declare("booleans", { key = "hires_diversion", label = "Scroll Wheel Diversion", category = "Scroll Wheel" })
   end
   if has(features, K375S_FN_INVERSION) then
-    -- Reply is [host, inverted, default, caps]; host 0 addresses the current host.
-    local current = feature(dev, K375S_FN_INVERSION, 0x00, bytes(0))
+    local current = feature(dev, K375S_FN_INVERSION, 0x00, bytes(0xff))
     dev.fn_inversion = { value = (current:byte(2) or 0) ~= 0, writeable = true }
     declare("booleans", { key = "fn_inversion", label = "Swap Fx Function", category = "Keyboard",
       read_only = not dev.fn_inversion.writeable })
@@ -1251,7 +1257,9 @@ callbacks = {
       dev.hires.mode = mode
     elseif key == "fn_inversion" then
       if not dev.fn_inversion or not dev.fn_inversion.writeable then error("Fn inversion is read-only") end
-      feature(dev, K375S_FN_INVERSION, 0x10, bytes(0, value and 1 or 0))
+      local host = dev.hidpp.features[HOSTS_INFO] and feature(dev, HOSTS_INFO, 0x00):byte(4) or 0xff
+      local echo = feature(dev, K375S_FN_INVERSION, 0x10, bytes(host, value and 1 or 0))
+      if ((echo:byte(2) or 0) ~= 0) ~= value then error("the keyboard did not apply the Fn inversion change") end
       dev.fn_inversion.value = value
     elseif key == "brightness_on" then
       if not dev.brightness or not dev.brightness.has_on_off then error("brightness on/off unavailable") end
@@ -1276,7 +1284,7 @@ callbacks = {
       out[#out + 1] = { key = "hires_diversion", value = (current & 0x01) ~= 0 }
     end
     if dev.fn_inversion then
-      dev.fn_inversion.value = (feature(dev, K375S_FN_INVERSION, 0x00, bytes(0)):byte(2) or 0) ~= 0
+      dev.fn_inversion.value = (feature(dev, K375S_FN_INVERSION, 0x00, bytes(0xff)):byte(2) or 0) ~= 0
       out[#out + 1] = { key = "fn_inversion", value = dev.fn_inversion.value }
     end
     if dev.brightness and dev.brightness.has_on_off then

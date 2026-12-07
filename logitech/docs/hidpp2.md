@@ -2,7 +2,7 @@
 
 The modern, **feature-enumerated** half of [HID++](protocol.md). A device exposes a table of *features* identified by 16-bit codes; each present feature is assigned a runtime *index* discovered through the ROOT feature (`0x0000`) before any call. Used by current mice, keyboards and headsets.
 
-Code: [`main.lua`](../main.lua) contains the feature table and the battery, audio, keys, RGB, report-rate, DPI, and onboard-profile codecs. See [protocol.md](protocol.md) for the shared frame format. Historical Rust symbol names are retained below for continuity with the original notes.
+Code: [`lib/hidpp2.lua`](../lib/hidpp2.lua) holds the feature table and the battery, audio, report-rate, DPI and keyboard codecs; lighting, onboard profiles, profile management and key remapping live in [`lib/hidpp2/`](../lib/hidpp2). See [protocol.md](protocol.md) for the shared frame format.
 
 **Credits:** Solaar (GPL-2.0-or-later): `hidpp20.py`, `settings_templates.py`, `settings_validator.py` by Daniel Pavel and contributors.
 
@@ -59,7 +59,7 @@ A receiver answers for a sleeping slot with a zeroed record rather than an error
 
 ### Feature codes (`v2/mod.rs`)
 
-ROOT `0x0000`, FEATURE_SET `0x0001`, FIRMWARE_VERSION `0x0003`, DEVICE_NAME `0x0005`, DEVICE_FRIENDLY_NAME `0x0007`, BATTERY_VOLTAGE `0x1001`, UNIFIED_BATTERY `0x1004`, WIRELESS_DEVICE_STATUS `0x1D4B`, ADC_MEASUREMENT `0x1F20`, HIRES_WHEEL `0x2121`, ADJUSTABLE_DPI `0x2201`, K375S_FN_INVERSION `0x40A3`, KEYBOARD_LAYOUT_2 `0x4540`, REPROG_CONTROLS_V4 `0x1b04`, BRIGHTNESS_CONTROL `0x8040`, REPORT_RATE `0x8060`, EXT_REPORT_RATE `0x8061`, RGB_EFFECTS `0x8071`, PER_KEY_LIGHTING_V2 `0x8081`, GKEY `0x8010`, ONBOARD_PROFILES `0x8100`, MOUSE_BUTTON_SPY `0x8110`, SIDETONE `0x8300`, EQUALIZER `0x8310`. PROFILE_MANAGEMENT `0x8101`, FULL_KEY_CUSTOMIZATION `0x1b05`, CONTROL_LIST `0x1b10`. Declared but unused: `0x2202`, `0x1bc0`.
+ROOT `0x0000`, FEATURE_SET `0x0001`, FIRMWARE_VERSION `0x0003`, DEVICE_NAME `0x0005`, DEVICE_FRIENDLY_NAME `0x0007`, BATTERY_VOLTAGE `0x1001`, UNIFIED_BATTERY `0x1004`, WIRELESS_DEVICE_STATUS `0x1D4B`, ADC_MEASUREMENT `0x1F20`, HIRES_WHEEL `0x2121`, ADJUSTABLE_DPI `0x2201`, K375S_FN_INVERSION `0x40A3`, HOSTS_INFO `0x1815`, KEYBOARD_LAYOUT_2 `0x4540`, REPROG_CONTROLS_V4 `0x1b04`, BRIGHTNESS_CONTROL `0x8040`, REPORT_RATE `0x8060`, EXT_REPORT_RATE `0x8061`, RGB_EFFECTS `0x8071`, PER_KEY_LIGHTING_V2 `0x8081`, GKEY `0x8010`, ONBOARD_PROFILES `0x8100`, MOUSE_BUTTON_SPY `0x8110`, SIDETONE `0x8300`, EQUALIZER `0x8310`. PROFILE_MANAGEMENT `0x8101`, FULL_KEY_CUSTOMIZATION `0x1b05`, CONTROL_LIST `0x1b10`. Declared but unused: `0x2202`, `0x1bc0`.
 
 ### FIRMWARE_VERSION (`0x0003`) - `v2/firmware.rs`
 
@@ -93,7 +93,9 @@ Read-only V0 feature with **no getter**; the only payload is the device-initiate
 
 | Function | Bytes sent | Params | Notes |
 |----------|-----------|--------|-------|
-| getStatus (`0x10`) | `11 dd fi 11 ··` | none | reply `[level, ?, charging, …]`: byte 0 = percent (zero uses the coarse level in byte 1); byte 2 is a status enum: 1/2/4 charging, 0/3 discharging, errors unknown |
+| getStatus (`0x10`) | `11 dd fi 11 ··` | none | reply `[level, coarse level, status, …]`: byte 0 = percent (zero uses the coarse level in byte 1); byte 2 status: `0` discharging, `1` charging, `2` charging nearly full, `3` full, `4` slow charging, `5`–`7` battery errors |
+
+Status `0` is published as discharging, `1`–`4` as charging (the daemon has no full state), `5` and above as unknown.
 
 ### ADC_MEASUREMENT (`0x1F20`) / BATTERY_VOLTAGE (`0x1001`) - cell voltage
 
@@ -101,9 +103,21 @@ LIGHTSPEED headsets report a **cell voltage**, not a percentage (the PRO X `0x0A
 
 | Function | Bytes sent | Params | Notes |
 |----------|-----------|--------|-------|
-| getVoltage (`0x00`) | `11 dd fi 01 00 ··` | `[0x00]` | reply: BE-u16 mV in bytes 0–1; byte 2 flags: BATTERY_VOLTAGE bit 7 = charging; ADC bit 0 = valid, bit 1 = charging |
+| getVoltage (`0x00`) | `11 dd fi 01 00 ··` | `[0x00]` | reply: BE-u16 mV in bytes 0–1; byte 2 flags (below) |
 
-`voltage_to_percent` maps mV → 0–100% by piecewise-linear interpolation over a discharge curve. A `0` mV reading means the headset is **asleep** (dongle on, earcups off); the same condition makes SIDETONE/EQUALIZER reads return `logitech_internal` (`0x05`); all are treated as "not yet available" and the 30 s battery poll retries. The two voltage features share this exact reply layout.
+Flags, as decoded by the kernel's `hid-logitech-hidpp`:
+
+| Feature | Flags | Published status |
+|---------|-------|------------------|
+| BATTERY_VOLTAGE | bit 7 clear | discharging |
+| BATTERY_VOLTAGE | bit 7 set, bits 0–2 = `0` (bits 3/4 fast/slow) | charging |
+| BATTERY_VOLTAGE | bit 7 set, bits 0–2 = `1` (charge complete) | charging |
+| BATTERY_VOLTAGE | bit 7 set, bits 0–2 = `2` (charge fault) or `3`–`7` | unknown |
+| ADC_MEASUREMENT | bit 0 clear | no reading (headset not linked) |
+| ADC_MEASUREMENT | `0x01` / `0x03` / `0x07` | discharging / charging / charging (complete) |
+| ADC_MEASUREMENT | any other value | unknown |
+
+`voltage_percent` maps mV → 0–100% by piecewise-linear interpolation over Solaar's discharge curve, rounded to the nearest percent. A `0` mV reading means the headset is **asleep** (dongle on, earcups off); the same condition makes SIDETONE/EQUALIZER reads return `logitech_internal` (`0x05`); all are treated as "not yet available" and the 30 s battery poll retries. The two voltage features share this exact reply layout.
 
 
 **Auto power-off timer** (LIGHTSPEED headsets, ADC_MEASUREMENT): function `0x10` returns the timer in minutes in byte 0 (PRO X Wireless: 30), and `0x20 [minutes]` sets it. Exposed as the `power_off_timer` range control, 1–60 min.
@@ -125,7 +139,7 @@ LIGHTSPEED headsets report a **cell voltage**, not a percentage (the PRO X `0x0A
 | Function | Bytes sent | Params | Notes |
 |----------|-----------|--------|-------|
 | getReportRateList (`0x10`) | `11 dd fi 11 ··` | none | reply BE-u16 flags; bit *i* ⇒ rate-table index *i* supported |
-| getReportRate (`0x20`) | `11 dd fi 21 ··` | none | reply byte 0 = current rate index |
+| getReportRate (`0x20`) | `11 dd fi 21 <conn> ··` | `[connection type]` | `0` wired for a direct device, `1` gaming wireless for a receiver child; reply byte 0 = current rate index |
 | setReportRate (`0x30`) | `11 dd fi 31 <idx> ··` | `[rate_idx]` | requires host mode |
 
 **Report-rate bitmaps.** REPORT_RATE units are **milliseconds** (bit *i* ⇒ `(i+1)` ms). EXT_REPORT_RATE units are **table indices**: the 7-entry `EXT_REPORT_RATES` table maps each index to a `(label, ms)` (8/4/2/1 ms, then 500/250/125 µs which all store ms = 0). `read_report_rates` normalises both into a `Vec<ReportRateOption { wire_index, ms, label }>` so the device matches the current selection by `wire_index`, never re-deriving sub-ms rates from ms.
@@ -136,13 +150,13 @@ LIGHTSPEED headsets report a **cell voltage**, not a percentage (the PRO X `0x0A
 
 | Function | Bytes sent | Params | Notes |
 |----------|-----------|--------|-------|
-| getSensorDpiList (`0x10`) | `11 dd fi 11 00 00 <chunk> ··` | `[sensor=0, dir=0, chunk_idx]` | reply byte 0 = sensor echo, rest = DPI-list bytes; iterate chunks (max 16) until `0x0000` |
+| getSensorDpiList (`0x10`) | `11 dd fi 11 00 ··` | `[sensor=0]` | one request; reply byte 0 = sensor echo, then up to seven BE-u16 entries |
 | getSensorDpi (`0x20`) | `11 dd fi 21 ··` | none | reply carries current DPI (BE), with/without sensor echo |
 | setSensorDpi (`0x30`) | `11 dd fi 31 00 <dpi_hi> <dpi_lo> ··` | `[sensor=0, dpi_hi, dpi_lo]` (`encode_set_dpi`) | 3-byte form; a 5-byte variant is rejected by G502 X Plus (`INVALID_ARGUMENT`) |
 
 **DPI byte order** depends on where the value lives: on the wire (`encode_set_dpi`) it is **big-endian** (`1600 = 0x0640 → 06 40`); in a profile flash sector it is **little-endian** (`40 06`). A zero current DPI uses the default DPI in reply bytes 3–4 (zero-based), as in Solaar.
 
-**DPI-list range markers** (`parse_dpi_list`). `getSensorDpiList` returns BE-u16 entries terminated by `0x0000`. A u16 whose top 3 bits are all set (`value >> 13 == 0b111`) is a **range marker**: low 13 bits = step, the *next* u16 = inclusive end; the range expands from the last explicit value adding `step` while `≤ end`. E.g. `400`, marker `0xE190` (step 400), end `0x0640` → 800, 1200, 1600.
+**DPI list** (`dpi_list`). `getSensorDpiList` returns BE-u16 entries ending at `0x0000`, or at the end of the reply when seven entries fill it. A u16 whose top 3 bits are all set (`value >> 13 == 0b111`) is a **range marker**: low 13 bits = step, the *next* u16 = the range end; the range expands from the previous value adding `step` while below the end, and the end itself is always included even off the step grid. E.g. `400`, marker `0xE064` (step 100), end `0x0672` → 500 … 1600, then 1650. The list is sorted and deduplicated. A reply that echoes another sensor, a marker with step 0 or without a previous value, or an end below its start yields no list, and the device gets no DPI control.
 
 ### ONBOARD_PROFILES (`0x8100`) - `settings/onboard.rs`
 
@@ -212,12 +226,20 @@ Feature presence over-declares: a keyboard may advertise `0x2121` with no physic
 
 ### K375S_FN_INVERSION (`0x40A3`) - `v2/mod.rs`
 
-F-row inversion (media keys vs F1–F12). Both functions carry a host index; host `0` addresses the current host on single-host keyboards.
+F-row inversion (media keys vs F1–F12). Both functions carry a host index; `0xFF` means the current host.
 
 | Function | Bytes sent | Params | Notes |
 |----------|-----------|--------|-------|
-| getGlobalFnInversion (`0x00`) | `11 dd fi 01 <host> ··` | `[host]` | reply `[host, inverted, default, caps]`; byte 1 ≠ 0 = inverted |
-| setGlobalFnInversion (`0x10`) | `11 dd fi 11 <host> <0/1> ··` | `[host, state]` | |
+| getGlobalFnInversion (`0x00`) | `11 dd fi 01 FF ··` | `[host]` | reply `[host, inverted, default, caps]`; byte 1 ≠ 0 = inverted |
+| setGlobalFnInversion (`0x10`) | `11 dd fi 11 <host> <0/1> ··` | `[host, state]` | reply echoes `[host, state, default, caps]` |
+
+Reads address `0xFF`. A write addresses the current host slot read from HOSTS_INFO (`0x1815`) function `0x00`, reply byte 3; only a keyboard without HOSTS_INFO is written at `0xFF`. A write whose echoed state differs from the requested one fails.
+
+### HOSTS_INFO (`0x1815`)
+
+| Function | Bytes sent | Params | Notes |
+|----------|-----------|--------|-------|
+| getFeatureInfo (`0x00`) | `11 dd fi 01 ··` | none | reply byte 0 capabilities, byte 2 host count, byte 3 current host (0-based) |
 
 ### BRIGHTNESS_CONTROL (`0x8040`) - `v2/mod.rs`
 
@@ -338,7 +360,7 @@ LED records use the RGB_EFFECTS parameter layouts; records 0/1 run while active,
 **What the plugin does with it.**
 
 - *Onboard profiles*: each user directory profile is a slot; the slot is restorable when the factory partition holds the same id, and switching uses configure. Entries cannot be disabled, so that control is rejected.
-- *Host mode*: RGB_EFFECTS `manageSwControl` (`0x50`) with flags `1` is accepted but the onboard lighting stays visible, so the claim is `0x8101 0x60 [05]`, then `0x8071 0x50 [01 03 06]` (own clusters and power modes, report idle and activity), then `0x8071 0x80 [01 01]` because the firmware may have left the LEDs in power save (`02`). Host mode holds between applies: the mode write is only repeated after a release or after a `0x8101` event reports a mode change, and it waits out flash activity like the other profile-management requests; every apply still renews the `0x50`/`0x80` ownership. A profile reload (a key preset or profile write) hands the LEDs to the profile, so it renews the ownership and plays the selected host state again. Devices without `0x8101` keep `[01 01]`. The claim moves the idle timeout (`0x70`, `[getOrSet, flags u16, idle u16, sleep u16]`) to the sleep timeout; on the idle event (`0x8071` event `0x10`, byte 0 = `00`) the plugin sets power mode off (`0x80 [01 03]`), and on activity (byte 0 = `01`) it re-applies the last lighting state. Idle never rewrites `0x50`: any `0x50` write makes the firmware report activity for about four seconds. Only the re-apply relights the LEDs after the firmware's sleep timeout. The idle/active pair the firmware emits right after a claim is ignored for two seconds. The "Host mode" control writes the saved idle timeout back, releases with `0x8071 0x50 [01 00 00]`, then `0x8101 0x60 [03]`; turning it back on claims first, moves the idle timeout again and replays the last live effect.
+- *Host mode*: RGB_EFFECTS `manageSwControl` (`0x50`) with flags `1` is accepted but the onboard lighting stays visible, so the claim is `0x8101 0x60 [05]`, then `0x8071 0x50 [01 03 06]` (own clusters and power modes, report idle and activity), then `0x8071 0x80 [01 01]` because the firmware may have left the LEDs in power save (`02`). Host mode holds between applies: the mode write is only repeated after a release or after a `0x8101` event reports a mode change, and it waits out flash activity like the other profile-management requests; every apply still renews the `0x50`/`0x80` ownership. A profile reload (a key preset or profile write) hands the LEDs to the profile, so it renews the ownership and plays the selected host state again. Devices without `0x8101` keep `[01 01]`. The claim moves the idle timeout (`0x70`, `[getOrSet, flags u16, idle u16, sleep u16]`) to the sleep timeout, writing back the flags it read; on the idle event (`0x8071` event `0x10`, byte 0 = `00`) the plugin sets power mode off (`0x80 [01 03]`), and on activity (byte 0 = `01`) it re-applies the last lighting state. Idle never rewrites `0x50`: any `0x50` write makes the firmware report activity for about four seconds. Only the re-apply relights the LEDs after the firmware's sleep timeout. The idle/active pair the firmware emits right after a claim is ignored for two seconds. The "Host mode" control writes the saved flags and idle timeout back, releases with `0x8071 0x50 [01 00 00]`, then `0x8101 0x60 [03]`; turning it back on claims first, moves the idle timeout again and replays the last live effect.
 - *Onboard lighting*: while host mode is off, a static colour or native effect is stored in the active profile (records 1 and 3, flags `00`) and the profile is re-activated, so the keyboard keeps it without the daemon. A profile that already holds the requested records is neither rewritten nor reloaded. Streaming states still claim host mode.
 - *Signature*: when record 0 holds a signature pair (`18`/`19`, `1a`/`1b`, `0f`/`10`) the plugin offers it as the native effect `signature` with its two colours (`color1`, `color2`, shown side by side) and brightness read from the record. Applying it writes records 0 and 2, sets flags `03` and hands the LEDs back (the effect is not in the RGB_EFFECTS table, only the firmware plays it).
 - *Restore to default*: copies the factory file of the same id over the user file, updates the directory entry's length and checksum, and re-activates the profile when it is the active one.
@@ -456,16 +478,16 @@ A graphic equalizer of **N signed-dB bands** read from the device; no named pres
 | getBands (`0x20`) | `11 dd fi 21 00 ··` | read-prefix `0x00` | reply has **no** echoed prefix; `count` signed `i8` dB from byte 0 |
 | setBands (`0x30`) | `11 dd fi 31 02 <b0> <b1> … ··` | `0x02` then `count` signed `i8` | write-prefix `0x02` selects the custom band set |
 
-**getInfo fix-up:** `dbMin`/`dbMax` of 0 mean "use ∓`dbRange`": `[4, 12, 0, 0, 0]` → 4 bands spanning −12..+12 dB. **Band encoding:** the wire byte *is* the signed dB (`-12 → 0xF4`, `+6 → 0x06`), clamped to `[dbMin, dbMax]`; no bias or scale. A round-trip property test lives in `v2/audio.rs`.
+**getInfo fix-up:** `dbMin` and `dbMax` both 0 mean "use ∓`dbRange`": `[4, 12, 0, 0, 0]` → 4 bands spanning −12..+12 dB. When either is non-zero both are taken as given: `[4, 12, 0, 0, 6]` → 0..+6 dB. **Band encoding:** the wire byte *is* the signed dB (`-12 → 0xF4`, `+6 → 0x06`), clamped to `[dbMin, dbMax]`; no bias or scale. A round-trip property test lives in `v2/audio.rs`.
 
-**Headset discovery & transport.** LIGHTSPEED headsets (PRO X `0x0ABA`, PRO X 2 `0x0AF7`, G733 `0x0AB5`/`0x0AFE`, G535 `0x0AC4`, G935 `0x0A87`, G533 `0x0A66`) enumerate as a **single composite USB device**; headset and dongle share one PID, no separate receiver. HID++ rides **interface 3** (vendor usage page `0xFF43`; `0` on Linux hidraw), addressed at device index `0xFF`, and the interface declares **no short report**; `open_wired` with `DirectReport::LongOnly` forces every request long. On Linux one hidraw node carries both report IDs as a single handle.
+**Headset discovery & transport.** LIGHTSPEED headsets (PRO X `0x0ABA`, PRO X 2 `0x0AF7`, G733 `0x0AB5`/`0x0AFE`, G535 `0x0AC4`, G935 `0x0A87`, G533 `0x0A66`) enumerate as a **single composite USB device**; headset and dongle share one PID, no separate receiver. HID++ rides **interface 3** (vendor usage page `0xFF43`), addressed at device index `0xFF`, and the interface declares **no short report**, so the plugin switches the device to long-only requests (see [protocol.md](protocol.md)). On Linux one hidraw node carries both report IDs as a single handle.
 
 ---
 
 ## 8. Responses
 
 - **getFeature** (ROOT `0x00`) - byte 0 = the feature's runtime index; `0` = absent.
-- **Battery** (UNIFIED getStatus) - byte 0 = percent (zero uses the coarse level in byte 1); byte 2 is a status enum: 1/2/4 charging, 0/3 discharging, errors unknown; voltage features decode BE-u16 mV + status byte.
+- **Battery** (UNIFIED getStatus) - byte 0 = percent (zero uses the coarse level in byte 1); byte 2 status: 0 discharging, 1–4 charging, 5 and above unknown; voltage features decode BE-u16 mV plus the flags in §3.
 - **DPI** (`parse_current_dpi`) - DPI big-endian; longer replies echo the sensor in byte 0 (DPI in 1..3), shorter put DPI in 0..2. A decoded `0` reads as unknown (`None`).
 - **Error replies** - sub-ID `0x8F`/`0xFF`; see [protocol.md](protocol.md).
 - **Firmware / device name** - resolved at enumeration; firmware-string decode is not invoked.

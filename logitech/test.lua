@@ -512,7 +512,7 @@ local function lighting_power_tests(h)
   halod.monotonic_ms = function() return now end
   local function feature(_, code, func, params)
     sent[#sent + 1] = { code = code, func = func, params = { (params or ""):byte(1, -1) } }
-    if code == 0x8071 and func == 0x70 then return string.char(0, 0, 0, 0, 60, 0x01, 0x2c) end
+    if code == 0x8071 and func == 0x70 then return string.char(0, 0x00, 0x05, 0, 60, 0x01, 0x2c) end
     return ""
   end
   local lighting = halod.require("lib.hidpp2.lighting")({ bytes = string.char, feature = feature,
@@ -527,6 +527,15 @@ local function lighting_power_tests(h)
   lighting.restore_rgb_control(dev)
   h:assert_eq(sent[1], { code = 0x8071, func = 0x50, params = { 1, 3, 6 } },
     "the claim subscribes to idle and activity together")
+  local function timer_writes()
+    local out = {}
+    for _, packet in ipairs(sent) do
+      if packet.func == 0x70 and packet.params[1] == 1 then out[#out + 1] = packet.params end
+    end
+    return out
+  end
+  h:assert_eq(timer_writes(), { { 1, 0x00, 0x05, 0x01, 0x2c, 0x01, 0x2c } },
+    "moving the idle timeout writes back the power-mode flags it read")
   h:assert_eq(lighting.user_activity_report(dev, event(0)), false, "the G915 X idle report is recognised")
   h:assert_eq(lighting.user_activity_report(dev, event(1)), true, "the G915 X activity report is recognised")
 
@@ -536,6 +545,91 @@ local function lighting_power_tests(h)
   h:assert_eq(sent, { { code = 0x8071, func = 0x80, params = { 1, 3 } } },
     "idle only sets power mode off: rewriting the subscription makes the firmware report activity at once")
   h:assert(dev.lighting.sleeping, "idle leaves the LEDs waiting for activity")
+  sent = {}
+  lighting.release_rgb_control(dev)
+  h:assert_eq(timer_writes(), { { 1, 0x00, 0x05, 0, 60, 0x01, 0x2c } },
+    "releasing restores the idle timeout with the power-mode flags it read")
+end
+
+local function feature_decode_tests(h, report)
+  for status, expected in pairs({ [0] = "discharging", [1] = "charging", [2] = "charging", [3] = "charging",
+      [4] = "charging", [5] = "unknown", [6] = "unknown", [7] = "unknown" }) do
+    local unified = h:open({ reads = {
+      report(0x10, 0xff, 0, 0x0a, { 2 }),
+      report(0x11, 0xff, 2, 0x0a, { 1 }),
+      report(0x11, 0xff, 2, 0x1a, { 0x10, 0x04 }),
+      report(0x11, 0xff, 1, 0x1a, { 80, 0, status }),
+    } })
+    h:assert(unified:initialize(), "unified battery status fixture initializes")
+    h:assert_eq(unified:get_batteries()[1].status, expected,
+      string.format("unified battery status %d is %s", status, expected))
+  end
+
+  local function dpi_list_dev(list)
+    local dev = h:open({ reads = {
+      report(0x10, 0xff, 0x00, 0x0a, { 2 }),
+      report(0x11, 0xff, 0x02, 0x0a, { 1 }),
+      report(0x11, 0xff, 0x02, 0x1a, { 0x22, 0x01 }),
+      report(0x11, 0xff, 0x01, 0x1a, list),
+      report(0x11, 0xff, 0x01, 0x2a, { 0, 0x03, 0x20 }),
+    } })
+    h:assert(dev:initialize(), "DPI list fixture initializes")
+    return dev
+  end
+  local full_list = dpi_list_dev({ 0, 0x01, 0x90, 0x03, 0x20, 0x04, 0xb0, 0x06, 0x40, 0x07, 0xd0, 0x09, 0x60,
+    0x0c, 0x80 })
+  h:assert_eq(full_list:dpi_status().available_dpis, { 400, 800, 1200, 1600, 2000, 2400, 3200 },
+    "a list that fills the reply parses all seven values without a terminator")
+  local list_requests = 0
+  for _, w in ipairs(full_list:writes()) do
+    if w.data[3] == 0x01 and w.data[4] == 0x1a then
+      list_requests = list_requests + 1
+      h:assert_eq({ w.data[5], w.data[6], w.data[7] }, { 0, 0, 0 }, "the DPI list request names sensor 0 only")
+    end
+  end
+  h:assert_eq(list_requests, 1, "the DPI list is one request")
+  local ranged = dpi_list_dev({ 0, 0x01, 0x90, 0xe0, 0x64, 0x06, 0x72 }):dpi_status().available_dpis
+  h:assert_eq(#ranged, 14, "a range expands by its step and ends on its last value")
+  h:assert_eq({ ranged[1], ranged[13], ranged[14] }, { 400, 1600, 1650 },
+    "a range end off the step grid is kept")
+  h:assert_eq(dpi_list_dev({ 0, 0x03, 0x20, 0x01, 0x90, 0x03, 0x20 }):dpi_status().available_dpis, { 400, 800 },
+    "the DPI list is sorted without duplicates")
+  local other_sensor = dpi_list_dev({ 1, 0x01, 0x90, 0x03, 0x20 })
+  local current_reads = 0
+  for _, w in ipairs(other_sensor:writes()) do
+    if w.data[3] == 0x01 and w.data[4] == 0x2a then current_reads = current_reads + 1 end
+  end
+  h:assert_eq(current_reads, 0, "a DPI list echoing another sensor publishes no DPI control")
+
+  local child_rate = h:open({ key = "1", reads = {
+    report(0x10, 0x01, 0x00, 0x1a, { 4, 5, 0x5a }),
+    report(0x10, 0x01, 0x00, 0x0a, { 2 }),
+    report(0x11, 0x01, 0x02, 0x0a, { 1 }),
+    report(0x11, 0x01, 0x02, 0x1a, { 0x80, 0x61 }),
+    report(0x11, 0x01, 0x01, 0x1a, { 0, 0x09 }),
+    report(0x11, 0x01, 0x01, 0x2a, { 3 }),
+  } })
+  h:assert(child_rate:initialize(), "receiver child report-rate fixture initializes")
+  local child_rate_writes = child_rate:writes()
+  h:assert_eq({ child_rate_writes[6].data[4], child_rate_writes[6].data[5] }, { 0x2a, 1 },
+    "a receiver child reads its report rate for the gaming wireless connection")
+  local function eq_range(info)
+    local dev = h:open({ reads = {
+      report(0x10, 0xff, 0x00, 0x0a, { 2 }),
+      report(0x11, 0xff, 0x02, 0x0a, { 1 }),
+      report(0x11, 0xff, 0x02, 0x1a, { 0x83, 0x10 }),
+      report(0x11, 0xff, 0x01, 0x0a, info),
+      report(0x11, 0xff, 0x01, 0x1a, { 0, 0, 31, 0, 250 }),
+      report(0x11, 0xff, 0x01, 0x2a, { 0, 0 }),
+    } })
+    h:assert(dev:initialize(), "equalizer range fixture initializes")
+    local band = dev:get_equalizer().bands[1]
+    return { band.min, band.max }
+  end
+  h:assert_eq(eq_range({ 2, 12, 0, 0, 0 }), { -12.0, 12.0 }, "zero bounds mean the symmetric range")
+  h:assert_eq(eq_range({ 2, 12, 0, 0, 6 }), { 0.0, 6.0 }, "a zero minimum with a set maximum is a real bound")
+  h:assert_eq(eq_range({ 2, 12, 0, 0xfa, 0 }), { -6.0, 0.0 }, "a zero maximum with a set minimum is a real bound")
+
 end
 
 return function(h)
@@ -546,6 +640,7 @@ return function(h)
     while #out < 20 do out[#out + 1] = 0 end
     return out
   end
+  feature_decode_tests(h, report)
 
   local dev = h:open({ reads = {
     report(0x10, 0xff, 0x00, 0x0a, { 2 }),             -- ROOT -> FEATURE_SET index
@@ -611,12 +706,13 @@ return function(h)
   h:assert_eq(approximate_battery.level, 50, "unified battery falls back to its coarse level")
   h:assert_eq(approximate_battery.status, "unknown", "a battery thermal error is not reported as charging")
 
-  local function voltage_battery(code, flags)
+  local function voltage_battery(code, flags, mv)
+    mv = mv or 4067
     local dev = h:open({ reads = {
       report(0x10, 0xff, 0, 0x0a, { 2 }),
       report(0x11, 0xff, 2, 0x0a, { 1 }),
       report(0x11, 0xff, 2, 0x1a, { code >> 8, code & 0xff }),
-      report(0x11, 0xff, 1, 0x0a, { 0x0f, 0xe3, flags }), -- 4067 mV
+      report(0x11, 0xff, 1, 0x0a, { mv >> 8, mv & 0xff, flags }),
     } })
     h:assert(dev:initialize(), "voltage battery fixture initializes")
     return dev:get_batteries()
@@ -628,6 +724,17 @@ return function(h)
   h:assert_eq(voltage_battery(0x1f20, 3)[1].status, "charging", "ADC charging bit is decoded")
   h:assert_eq(voltage_battery(0x1f20, 1)[1].status, "discharging", "ADC discharging bit is decoded")
   h:assert_eq(#voltage_battery(0x1f20, 0), 0, "invalid ADC measurement does not publish a battery")
+  for flags, expected in pairs({ [0x00] = "discharging", [0x80] = "charging", [0x88] = "charging",
+      [0x90] = "charging", [0x81] = "charging", [0x82] = "unknown", [0x83] = "unknown", [0x87] = "unknown" }) do
+    h:assert_eq(voltage_battery(0x1001, flags)[1].status, expected,
+      string.format("battery voltage flags 0x%02x are %s", flags, expected))
+  end
+  for flags, expected in pairs({ [0x07] = "charging", [0x0f] = "unknown", [0x05] = "unknown" }) do
+    h:assert_eq(voltage_battery(0x1f20, flags)[1].status, expected,
+      string.format("ADC flags 0x%02x are %s", flags, expected))
+  end
+  h:assert_eq(voltage_battery(0x1001, 0, 4025)[1].level, 85, "voltage percent rounds up past the midpoint")
+  h:assert_eq(voltage_battery(0x1001, 0, 4024)[1].level, 84, "voltage percent rounds down below the midpoint")
 
   -- ADJUSTABLE_DPI has an explicit list followed by a current-value query.
   -- Setting DPI must use function 0x30 and preserve sensor 0 in byte 5.
@@ -1123,6 +1230,8 @@ return function(h)
   local rate_writes = rate_dev:writes()
   h:assert_eq(rate_writes[6].data[4], 0x3a, "extended report-rate set function")
   h:assert_eq(rate_writes[6].data[5], 3, "report-rate writes advertised wire index")
+  h:assert_eq({ rate_writes[5].data[4], rate_writes[5].data[5] }, { 0x2a, 0 },
+    "a direct device reads its report rate for the wired connection")
 
   local rgb_dev = h:open({ reads = {
     report(0x10, 0xff, 0x00, 0x0a, { 2 }),
@@ -1299,24 +1408,50 @@ return function(h)
   for id = 1, 8 do h:assert(addressed[id], "G502 pixmap explicitly addresses LED " .. id) end
   h:assert_eq(mouse_writes[3].data[4], 0x7a, "G502 explicit frame commits atomically")
 
-  -- FN_INVERSION replies [host, inverted, default, caps] and takes [host, state];
-  -- a v0 feature (PRO X TKL) accepts the setter.
   local fn_dev = h:open({ pid = 0xc352, reads = {
     report(0x10, 0xff, 0x00, 0x0a, { 2 }),
     report(0x11, 0xff, 0x02, 0x0a, { 1 }),
     report(0x11, 0xff, 0x02, 0x1a, { 0x40, 0xa3, 0, 0 }),
-    report(0x11, 0xff, 0x01, 0x0a, { 0, 1, 0, 1 }),
+    report(0x11, 0xff, 0x01, 0x0a, { 0xff, 1, 0, 1 }),
   } })
   h:assert(fn_dev:initialize(), "fn-inversion fixture initializes")
   local fn_writes = fn_dev:writes()
-  h:assert_eq(fn_writes[#fn_writes].data[5], 0, "fn-inversion get addresses host 0")
+  h:assert_eq(fn_writes[#fn_writes].data[5], 0xff, "fn-inversion get addresses the current host")
   fn_dev:clear()
-  fn_dev:queue_read(report(0x11, 0xff, 0x01, 0x1a, { 0, 0, 0, 1 }))
+  fn_dev:queue_read(report(0x11, 0xff, 0x01, 0x1a, { 0xff, 0, 0, 1 }))
   fn_dev:set_boolean("fn_inversion", false)
   local fn_set = fn_dev:writes()[#fn_dev:writes()]
   h:assert_eq(fn_set.data[4], 0x1a, "fn-inversion set uses function 0x10")
-  h:assert_eq(fn_set.data[5], 0, "fn-inversion set addresses host 0")
+  h:assert_eq(fn_set.data[5], 0xff, "without HOSTS_INFO the set addresses the current host")
   h:assert_eq(fn_set.data[6], 0, "fn-inversion set carries the state second")
+
+  local function multi_host_fn_dev()
+    return h:open({ pid = 0xc352, reads = {
+      report(0x10, 0xff, 0x00, 0x0a, { 2 }),
+      report(0x11, 0xff, 0x02, 0x0a, { 3 }),
+      report(0x11, 0xff, 0x02, 0x1a, { 0x40, 0xa3, 0, 0 }),
+      report(0x11, 0xff, 0x02, 0x1a, { 0x00, 0x01, 0, 0 }),
+      report(0x11, 0xff, 0x02, 0x1a, { 0x18, 0x15, 0, 0 }),
+      report(0x11, 0xff, 0x01, 0x0a, { 0xff, 0, 0, 1 }),
+    } })
+  end
+  local host_fn_dev = multi_host_fn_dev()
+  h:assert(host_fn_dev:initialize(), "multi-host fn-inversion fixture initializes")
+  host_fn_dev:clear()
+  host_fn_dev:queue_read(report(0x11, 0xff, 0x03, 0x0a, { 0x01, 0, 3, 2 }))
+  host_fn_dev:queue_read(report(0x11, 0xff, 0x01, 0x1a, { 2, 1, 0, 1 }))
+  host_fn_dev:set_boolean("fn_inversion", true)
+  local host_writes = host_fn_dev:writes()
+  h:assert_eq({ host_writes[1].data[3], host_writes[1].data[4] }, { 0x03, 0x0a },
+    "the set first reads the current host from HOSTS_INFO")
+  h:assert_eq({ host_writes[2].data[4], host_writes[2].data[5], host_writes[2].data[6] }, { 0x1a, 2, 1 },
+    "the set addresses the HOSTS_INFO host slot, never 0xff")
+  local ignored_fn_dev = multi_host_fn_dev()
+  h:assert(ignored_fn_dev:initialize(), "ignored fn-inversion fixture initializes")
+  ignored_fn_dev:queue_read(report(0x11, 0xff, 0x03, 0x0a, { 0x01, 0, 3, 2 }))
+  ignored_fn_dev:queue_read(report(0x11, 0xff, 0x01, 0x1a, { 2, 0, 0, 1 }))
+  h:assert(not pcall(function() ignored_fn_dev:set_boolean("fn_inversion", true) end),
+    "an echo that keeps the old state fails the write")
 
   -- Effect table as reported by a G502 X Plus: Off, Static, Breathing, Cycle.
   local function g502_effects_dev()

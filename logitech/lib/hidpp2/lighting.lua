@@ -393,17 +393,17 @@ end
 local function idle_off_after_sleep_timeout(dev)
   local ok, timers = pcall(feature, dev, RGB_EFFECTS, 0x70, bytes(0))
   if not ok or #timers < 7 then return end
-  local idle_hi, idle_lo, sleep_hi, sleep_lo = timers:byte(4, 7)
+  local flags_hi, flags_lo, idle_hi, idle_lo, sleep_hi, sleep_lo = timers:byte(2, 7)
   local sleep = (sleep_hi << 8) | sleep_lo
   if sleep == 0 or sleep == 0xffff or (idle_hi == sleep_hi and idle_lo == sleep_lo) then return end
-  dev.lighting.saved_timers = { idle_hi, idle_lo, sleep_hi, sleep_lo }
-  pcall(feature, dev, RGB_EFFECTS, 0x70, bytes(1, 0, 0, sleep_hi, sleep_lo, sleep_hi, sleep_lo))
+  dev.lighting.saved_timers = { flags_hi, flags_lo, idle_hi, idle_lo, sleep_hi, sleep_lo }
+  pcall(feature, dev, RGB_EFFECTS, 0x70, bytes(1, flags_hi, flags_lo, sleep_hi, sleep_lo, sleep_hi, sleep_lo))
 end
 
 local function restore_power_timers(dev)
   local saved = dev.lighting.saved_timers
   dev.lighting.saved_timers, dev.lighting.power_configured = nil, nil
-  if saved then pcall(feature, dev, RGB_EFFECTS, 0x70, bytes(1, 0, 0, table.unpack(saved))) end
+  if saved then pcall(feature, dev, RGB_EFFECTS, 0x70, bytes(1, table.unpack(saved))) end
 end
 
 local function enter_host_mode(dev)
