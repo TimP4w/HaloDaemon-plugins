@@ -13,18 +13,18 @@ Two distinct generations coexist over one shared wire frame:
 - **[HID++ 1.0](hidpp1.md)**: register-based, read/write a 9-bit register address. Used by the Unifying/Lightspeed receiver for pairing, device lists, and connect/disconnect notifications.
 - **[HID++ 2.0](hidpp2.md)**: feature-enumerated, a device exposes a table of *features* (16-bit codes) whose runtime *indices* are discovered via the ROOT feature before any call. Used by modern mice, keyboards and headsets.
 
-The generation-specific register and feature tables live in their own pages above. The current Lua implementation is [`main.lua`](../main.lua); historical Rust symbol names are retained below where they make the old protocol notes easier to follow.
+The generation-specific register and feature tables live in their own pages above. [`lib/hidpp2.lua`](../lib/hidpp2.lua) holds the framing, the request path and the HID++ 2.0 features; [`lib/hidpp1.lua`](../lib/hidpp1.lua) holds the receiver register access; [`main.lua`](../main.lua) joins the two.
 
 ---
 
 ## 1. Packet layout
 
-Two report sizes, both built by `build_packet`:
+Two report sizes, both built by `packet`:
 
 | Report ID | Name | Length | Param region |
 | --- | --- | --- | --- |
-| `0x10` (`HIDPP_SHORT`) | short | 7 bytes (`SHORT_LEN`) | bytes `4..7` (3 bytes) |
-| `0x11` (`HIDPP_LONG`) | long | 20 bytes (`LONG_LEN`) | bytes `4..20` (16 bytes) |
+| `0x10` | short | 7 bytes | bytes `4..7` (3 bytes) |
+| `0x11` | long | 20 bytes | bytes `4..20` (16 bytes) |
 
 Header byte layout (both generations):
 
@@ -35,10 +35,10 @@ Byte 2: Sub-ID         1.0: register-access sub-ID (0x80/0x81/0x82/0x83)
                        2.0: feature index (from ROOT lookup)
 Byte 3: Address byte   1.0: register address low byte
                        2.0: function nibble (high) | software-ID nibble (low)
-Byte 4..N: params, zero-padded to frame length (build_packet truncates to fit)
+Byte 4..N: params, zero-padded to frame length (a longer payload is an error)
 ```
 
-**Device-number byte.** `RECEIVER_DEVNUM = 0xFF` addresses the receiver itself for HID++ 1.0 register access. Relayed/wireless devices use `1..=6`; a directly wired device is also addressed at `0xFF` (it is its own transport root, not slot 1).
+**Device-number byte.** `0xFF` addresses the receiver itself for HID++ 1.0 register access. Relayed/wireless devices use `1..=6`; a directly wired device is also addressed at `0xFF` (it is its own transport root, not slot 1).
 
 The meaning of bytes 2-3 differs per generation: see [HID++ 1.0](hidpp1.md) (sub-ID encodes direction plus register bit 9) and [HID++ 2.0](hidpp2.md) (feature index plus function|software-id).
 
@@ -50,23 +50,26 @@ The substrate exposes transport plumbing, not device commands (those live in the
 
 ### Short/long collections
 
-On Windows the HID++ interface splits into a short-report node (usage 1) and a long-report node (usage 2) on usage page `0xFF00`; on Linux a single hidraw node carries both with usage 0. `collection::select_hidpp_paths` resolves both paths and `HidppMessenger::start_listener` spawns a second reader task for the long handle when present. Both reader tasks route through the same `dispatch_packet`.
+On Windows the HID++ interface splits into a short-report collection (usage 1) and a long-report collection (usage 2) on usage page `0xFF00`; on Linux one hidraw node carries both. `send` writes a long (`0x11`) frame to the companion collection when the transport has one (`has_companion`), and every other frame to the primary collection.
 
-**Replies land on the collection matching the reply's report ID, not the request's.** A short (`0x10`) request whose reply is a long (`0x11`) report, the norm for HID++ 2.0 feature calls and for the `0x2B5` receiver register, arrives on the long node even though the request went out short. The host must therefore read both collections and match by `(devnum, sub_id)`; reading only the collection a request was written to loses the reply. The Lua plugin runtime gets the same guarantee from the merged `read_any` input queue (see the daemon's [HID transport documentation](https://github.com/TimP4w/HaloDaemon/blob/main/docs/transports/hid.md)).
+**Replies land on the collection matching the reply's report ID, not the request's.** A short (`0x10`) request whose reply is a long (`0x11`) report, the norm for the `0x2B5` receiver register, arrives on the long collection. `read_any` reads the merged input of both collections, and replies are matched by content, never by the collection that carried them (see the daemon's [HID transport documentation](https://github.com/TimP4w/HaloDaemon/blob/main/docs/transports/hid.md)).
 
-`hidpp::open_wired(vid, pid, interface, path, serial, report)` encapsulates this: it resolves the collection paths, opens a dual-handle transport (or, for composite devices that declare no short report, a single long-only handle), and returns a ready `HidppMessenger`. Both wired devices and the receiver use it; the device layer never touches collection resolution or routing.
+### Long-only devices
 
-### Force-long devices
+The LIGHTSPEED headsets and speakers expose an interface that declares no short report. `request` sends a ROOT call short first; when the short write is refused or left unanswered, it sets `dev.long_only` and repeats the call long. From then on every request to that device, ROOT included, goes out as a long report.
 
-The LIGHTSPEED headsets expose an interface that declares no short report: the 7-byte short form returns `EPIPE`. `open_wired` with `DirectReport::LongOnly` builds the messenger with `with_long_requests()`, routing every request (ROOT included) onto a long (`0x11`) report.
+### Requests and replies
 
-### Request/response multiplexing
+`request(dev, devnum, feature_index, func, args)` builds the frame with software ID `0x0A` and sends it; `dispatch` then reads `read_any(20)` until a report arrives with the same device number, sub-ID and address byte (and, for receiver register reads of `0x2B5` and `0x0F1`, the same selector byte). Every other report it reads goes back to the event path with `defer_event`, so notifications that arrive during a request reach `event` afterwards. One request is in flight at a time; the Lua worker is single-threaded.
 
-`HidppMessenger` owns the raw transport and serialises one in-flight request at a time (`request_lock`). Both the write and the wait for a reply are bounded at 2 s: a stalled control-transfer write on a headset must not park the whole sequential discovery loop forever.
+A request waits under two bounds at once:
 
-### Reader self-termination
+| Budget | Elapsed time | Empty read windows | Used for |
+| --- | --- | --- | --- |
+| normal | 1 s | 4 in a row | every request |
+| patient | 4 s | 100 in a row | PROFILE_MANAGEMENT (`0x8101`) calls, which wait out flash writes and profile reloads |
 
-A run of `MAX_CONSECUTIVE_READ_ERRORS` (20) read errors, or an explicit "disconnected"/"poll error", stops the listener (`classify_read_error`); this is just ahead of the 2 s hotplug monitor, so a vanished device is noticed promptly.
+Neither bound works alone on a receiver: it relays every paired device's notifications onto the same handle, so an active sibling keeps the line busy while a waking device outlasts a short run of empty windows. A request that exhausts its budget fails as unanswered; `retry` makes up to three attempts at an unanswered or asleep request, and a late reply to an earlier attempt satisfies the repeat because it carries the same header.
 
 ---
 
@@ -76,12 +79,13 @@ A run of `MAX_CONSECUTIVE_READ_ERRORS` (20) read errors, or an explicit "disconn
 | --- | --- | --- |
 | Short report ID | `0x10` | 7-byte frame, 3 param bytes |
 | Long report ID | `0x11` | 20-byte frame, 16 param bytes |
-| `RECEIVER_DEVNUM` | `0xFF` | Receiver itself, or a directly wired device |
+| Receiver device number | `0xFF` | Receiver itself, or a directly wired device |
 | Paired device numbers | `1..=6` | Receiver pairing slots |
-| Error sub-ID (wired) | `0x8F` | Byte 2 of an error reply |
-| Error sub-ID (Lightspeed wireless) | `0xFF` | Byte 2 of an error reply |
-| Request/write timeout | 2 s | Per request, write and reply wait each |
-| `MAX_CONSECUTIVE_READ_ERRORS` | 20 | Reader self-termination threshold |
+| Software ID | `0x0A` | Low nibble of a HID++ 2.0 address byte |
+| HID++ 1.0 error sub-ID | `0x8F` | Error raised by the receiver itself |
+| HID++ 2.0 error sub-ID | `0xFF` | Error raised by the device's feature |
+| Request budget | 1 s / 4 empty windows | Normal requests |
+| Patient budget | 4 s / 100 empty windows | PROFILE_MANAGEMENT requests |
 
 ### CRC-16/CCITT-FALSE
 
@@ -95,22 +99,27 @@ Shared by the HID++ 2.0 onboard-profile flash format (`crc16`):
 | Final XOR | none (`0x0000`) |
 | Check (`"123456789"`) | `0x29B1` |
 
-Used by [HID++ 2.0](hidpp2.md) ONBOARD_PROFILES sector writes; documented here because `crc16` lives in the shared `mod.rs`.
+Used by [HID++ 2.0](hidpp2.md) ONBOARD_PROFILES sector writes (`crc16` in [`lib/hidpp2/onboard.lua`](../lib/hidpp2/onboard.lua)).
 
 ---
 
 ## 4. Responses
 
-- **Reply matching**: `dispatch_packet` matches a reply on `(devnum, sub_id/feature_index)`, or accepts an error sub-ID for the same devnum.
-- **Wait bound**: a request waits roughly 1 s for its reply — an elapsed-time budget when the line is busy, four empty read windows when it is silent. Neither bound works alone on a receiver: it relays every paired device's notifications onto the same handle, so an active sibling exhausts a report count, while a waking device outlasts a short run of empty windows.
-- **Error replies**: `0x8F` (wired) or `0xFF` (Lightspeed wireless) in byte 2 marks an error reply: `[devnum, 0x8F/0xFF, feature_idx, func_byte, err_code, ...]`. The error is surfaced to the matching request.
-- **Orphaned replies**: an orphaned HID++ 2.0 feature response (feature-index sub-ID `< 0x40` with a nonzero software-ID nibble, i.e. `address & 0x0F == HIDPP_SW_ID`) is dropped rather than broadcast. Genuine 2.0 events carry swid 0; a nonzero swid means the packet is a late reply whose caller already timed out, and rebroadcasting it as a notification would re-trigger the reconcile read that solicited it, a self-sustaining storm.
+- **Reply matching**: `dispatch` accepts a report whose device number, sub-ID and address byte match the request. Any other report is deferred to the event path.
+- **Error replies**: `[report ID, devnum, 0x8F/0xFF, sub-ID or feature index, address byte, error code, ...]`. `0x8F` is a HID++ 1.0 error from the receiver: it answers for a relayed request when the paired device is off or unknown, and for its own registers. `0xFF` is a HID++ 2.0 error from the device's feature. The two share one code space with different meanings (`0x08` is "unknown device" from the receiver, "busy" from a device), so the error message names its source. An error reply fails the request only when its sub-ID and address bytes match it; others are deferred.
+- **Sleeping devices**: a receiver can answer for a sleeping slot with a zeroed record instead of an error, and can serve ROOT from its pairing cache. Before trusting a receiver child, the plugin pings it with ROOT getProtocolVersion carrying the echo byte `0x5A`; only the live device returns a non-zero protocol version with the echo. A zero FEATURE_SET index, or a feature walk that finds no feature, also means the device is asleep. A sleeping device fails `initialize` with `{ ok = false }`.
 
 ---
 
 ## 5. Polling & notifications
 
-Unmatched packets become `HidppNotification { devnum, sub_id, address, data }` broadcasts, except the dropped orphan case above. HID++ 1.0 sub-IDs (`>= 0x40`) put a device/register byte in byte 3, not a swid, so they always broadcast. Connect/disconnect and pairing notifications are HID++ 1.0 broadcasts from the receiver; see [HID++ 1.0](hidpp1.md).
+Reports that no request claims reach `event_source`, which routes them before `event` runs:
+
+- **`0x41` and `0x4A`** (receiver connection and pairing-lock notifications) go to the receiver root, whatever their device number. Their byte 3 is data, not a software ID.
+- **A non-zero software-ID nibble** in byte 3 marks a late reply to one of the plugin's own requests; it is dropped. Device notifications carry software ID 0.
+- **Device numbers `1..=6`** go to the receiver child in that slot; everything else goes to the device that read it.
+
+See [HID++ 1.0](hidpp1.md) for the receiver notifications.
 
 ---
 
