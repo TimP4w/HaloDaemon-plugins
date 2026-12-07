@@ -659,7 +659,7 @@ end
 local function feature_decode_tests(h)
   for status, expected in pairs({ [0] = "discharging", [1] = "charging", [2] = "charging", [3] = "full",
       [4] = "charging", [5] = "unknown", [6] = "unknown", [7] = "unknown" }) do
-    local unified = h:open({ reads = {
+    local unified = h:open({ pid = 0xc0de, reads = {
       report(0x10, 0xff, 0, 0x0a, { 2 }),
       report(0x11, 0xff, 2, 0x0a, { 1 }),
       report(0x11, 0xff, 2, 0x1a, { 0x10, 0x04 }),
@@ -671,7 +671,7 @@ local function feature_decode_tests(h)
   end
 
   local function dpi_list_dev(list)
-    local dev = h:open({ reads = {
+    local dev = h:open({ pid = 0xc0de, reads = {
       report(0x10, 0xff, 0x00, 0x0a, { 2 }),
       report(0x11, 0xff, 0x02, 0x0a, { 2 }),
       report(0x11, 0xff, 0x02, 0x1a, { 0x22, 0x01 }),
@@ -720,7 +720,7 @@ local function feature_decode_tests(h)
   h:assert_eq({ child_rate_writes[6].data[4], child_rate_writes[6].data[5] }, { 0x2a, 1 },
     "a receiver child reads its report rate for the gaming wireless connection")
   local function eq_range(info)
-    local dev = h:open({ reads = {
+    local dev = h:open({ pid = 0xc0de, reads = {
       report(0x10, 0xff, 0x00, 0x0a, { 2 }),
       report(0x11, 0xff, 0x02, 0x0a, { 1 }),
       report(0x11, 0xff, 0x02, 0x1a, { 0x83, 0x10 }),
@@ -972,7 +972,7 @@ local function discovery_tests(h)
   h:assert(not changed(own:pump_events()), "a late reply to our own request is dropped")
   h:assert_eq(#own:writes(), 0, "a late reply to our own request reads nothing")
 
-  local rate = h:open({ reads = {
+  local rate = h:open({ pid = 0xc0de, reads = {
     report(0x10, 0xff, 0x00, 0x0a, { 2 }),
     report(0x11, 0xff, 0x02, 0x0a, { 1 }),
     report(0x11, 0xff, 0x02, 0x1a, { 0x80, 0x61 }),
@@ -1320,71 +1320,66 @@ local function generic_path_tests(h)
     { name = "G560", pid = 0x0a78, usage_page = 0xff43, usage = 0x0202, replies = g560 },
   }
 
-  local function shape(result, dev, callbacks)
-    local out = { capabilities = result.capabilities, channels = {}, controls = {}, buttons = {}, defaults = {},
-      keys = {}, presets = {}, labels = {}, control_labels = {} }
-    if dev.equalizer then
-      for _, preset in ipairs(callbacks.get_equalizer(dev).presets) do out.presets[#out.presets + 1] = preset.id end
-    end
-    for _, channel in ipairs(result.channels or {}) do
-      out.channels[#out.channels + 1] = string.format("%s/%s/%d", channel.id, channel.topology, channel.led_count or 0)
-    end
-    for kind, list in pairs(result.controls or {}) do
-      for _, control in ipairs(list) do
-        out.controls[#out.controls + 1] = kind .. ":" .. control.key
-        out.control_labels[kind .. ":" .. control.key] = control.label
-      end
-    end
-    table.sort(out.controls)
-    for _, button in ipairs(result.key_remap and result.key_remap.buttons or {}) do
-      out.buttons[#out.buttons + 1] = button.cid
-      out.labels[button.cid] = button.label
-    end
-    for _, mapping in ipairs(result.key_remap and result.key_remap.default_mappings or {}) do
-      local base = mapping.base
-      out.defaults[#out.defaults + 1] = string.format("%d:%s:%s", mapping.cid, base.type,
-        tostring(base.direction or base.dpi))
-    end
-    table.sort(out.defaults)
+  local function remap_cids(result)
+    local out = {}
     for _, variant in ipairs({ "ansi", "iso" }) do
       for _, key in ipairs(result.keyboard and result.keyboard[variant].keys or {}) do
-        out.keys[#out.keys + 1] = variant .. ":" .. key.led_id .. ":" .. tostring(key.key)
+        if key.remap_cid then out[variant .. ":" .. (key.key or key.led_id)] = key.remap_cid end
       end
+    end
+    return out
+  end
+  local function labels(result)
+    local out = {}
+    for _, button in ipairs(result.key_remap and result.key_remap.buttons or {}) do out[button.cid] = button.label end
+    return out
+  end
+  local function defaults(result)
+    local out = {}
+    for _, mapping in ipairs(result.key_remap and result.key_remap.default_mappings or {}) do
+      out[mapping.cid] = mapping.base.type .. ":" .. tostring(mapping.base.direction or mapping.base.dpi)
     end
     return out
   end
 
   local original_log = log
   log = function() end
+  local results, devs, callbacks_of = {}, {}, {}
   for _, model in ipairs(models) do
-    local function run(pid)
-      local dev = { match = { vid = 0x046d, pid = pid, usage_page = model.usage_page or 0xff00, usage = model.usage or 1 },
-        transport = fake_transport({ table.unpack(model.replies) }) }
-      local callbacks = plugin()
-      local result = callbacks.initialize(dev)
-      h:assert(result.ok, string.format("%s initializes with pid 0x%04x", model.name, pid))
-      return shape(result, dev, callbacks)
-    end
-    local with_table, generic = run(model.pid), run(0xc0de)
-    h:assert(#with_table.capabilities > 0, model.name .. " fixture publishes capabilities")
-    h:assert_eq(generic.capabilities, with_table.capabilities,
-      model.name .. ": the generic path yields the per-model table's capability list")
-    h:assert_eq(generic.channels, with_table.channels, model.name .. ": the generic path finds the same LED channels")
-    h:assert_eq(generic.buttons, with_table.buttons, model.name .. ": the generic path finds the same buttons")
-    h:assert_eq(generic.defaults, with_table.defaults, model.name .. ": the generic path finds the same default bindings")
-    h:assert_eq(generic.keys, with_table.keys, model.name .. ": the generic path finds the same keys")
-    h:assert_eq(generic.presets, with_table.presets, model.name .. ": the generic path offers the same EQ presets")
-    if model.pid == 0xc095 then
-      h:assert_eq({ generic.labels[9], generic.labels[10], generic.labels[11], generic.labels[12], generic.labels[13] },
-        { "Left Click", "Right Click", "Middle Click", "Back", "Button 5" },
-        "generic spy buttons name the standard slots and number the rest")
-    end
-    h:assert_eq(generic.controls, with_table.controls, model.name .. ": the generic path finds the same controls")
-    if model.pid == 0x0a78 then
-      h:assert_eq({ generic.control_labels["ranges:bass_tone"], with_table.control_labels["ranges:bass_tone"] },
-        { "Bass", "Subwoofer Volume" }, "G560: the table only relabels the bass_tone control")
-    end
+    local dev = { match = { vid = 0x046d, pid = model.pid, usage_page = model.usage_page or 0xff00, usage = model.usage or 1,
+      vendor_wide = true }, transport = fake_transport({ table.unpack(model.replies) }) }
+    local callbacks = plugin()
+    local result = callbacks.initialize(dev)
+    h:assert(result.ok, model.name .. " initializes from its feature table")
+    results[model.name], devs[model.name], callbacks_of[model.name] = result, dev, callbacks
   end
+  local x = results["G502 X Plus"]
+  h:assert_eq(x.capabilities, { "onboard_profiles", "lighting", "key_remap", "controls" },
+    "G502 X Plus: every capability comes from the device")
+  h:assert_eq(labels(x), { [1] = "Profile Cycle", [2] = "DPI Up", [3] = "DPI Down", [9] = "Left Click",
+    [10] = "Right Click", [11] = "Middle Click", [12] = "Back", [13] = "DPI Shift", [14] = "Button 6",
+    [15] = "Wheel Left", [16] = "Wheel Right" }, "G502 X Plus: buttons are named from the onboard profile's bindings")
+  h:assert_eq(defaults(x), { [2] = "dpi_cycle:up", [3] = "dpi_cycle:down", [13] = "momentary_dpi:400" },
+    "G502 X Plus: default actions come from the onboard profile")
+  local hero = results["G502 Hero"]
+  h:assert_eq(defaults(hero), { [14] = "momentary_dpi:400", [15] = "dpi_cycle:down", [16] = "dpi_cycle:up" },
+    "G502 Hero: default actions come from the onboard profile")
+  local tkl = remap_cids(results["PRO X TKL"])
+  h:assert_eq({ tkl["ansi:f1"], tkl["ansi:f6"], tkl["ansi:f7"], tkl["iso:f3"] }, { 1, 6, nil, 3 },
+    "PRO X TKL: G-keys without LEDs of their own are bound to the F-row")
+  local g915 = remap_cids(results["G915 X"])
+  h:assert_eq({ g915["ansi:a"], g915["ansi:180"], g915["ansi:155"], g915["ansi:181"] }, { 0x0122, 0x018f, 0x00e5, nil },
+    "G915 X: keys, G-keys and media keys are bound through their control ids")
+  local g560, g560_dev, g560_callbacks = results["G560"], devs["G560"], callbacks_of["G560"]
+  local presets = {}
+  for _, preset in ipairs(g560_callbacks.get_equalizer(g560_dev).presets) do presets[#presets + 1] = preset.id end
+  h:assert_eq(presets, { "custom", "flat", "fps", "moba", "bass_boost", "cinematic", "communications" },
+    "G560: the presets follow from its ten band frequencies")
+  h:assert_eq(#g560.channels, 4, "G560: four lighting zones from the device")
+  g560_dev.transport.written, g560_dev.transport.replies = {}, { frame(8, 0x2a, {}) }
+  g560_callbacks.set_range(g560_dev, "brightness", 60)
+  h:assert_eq({ table.unpack(g560_dev.transport.written[1], 3, 6) }, { 8, 0x2a, 0, 50 },
+    "G560: brightness snaps to the levels its firmware accepts")
   local zones = { match = { vid = 0x046d, pid = 0xc0de, usage_page = 0xff00, usage = 1 }, transport = fake_transport(joined(
     walk({ 0x0001, 0x8071 }),
     { frame(2, 0x0a, { 0, 0, 2 }),
@@ -1674,6 +1669,95 @@ local function bolt_session_tests(h)
   local writes = data(full)
   h:assert_eq({ writes[2], writes[3] }, { long({ 0x11, 0xff, 0x82, 0xc1, 0x02 }), RESTORE },
     "a refused pairing is cancelled and the flags restored")
+end
+
+local function keyboard_binding_tests(h)
+  do
+  local profiles = halod.require("lib.hidpp2.profiles")()
+  local function tkl_keyboard()
+    local ids = {}
+    for id = 1, 111 do if id < 80 or id > 96 then ids[#ids + 1] = id end end
+    return (profiles.discovered_keyboard(ids))
+  end
+  local function gkeys(count)
+    local out = {}
+    for n = 1, count do out[n] = { cid = n } end
+    return out
+  end
+  local gpro = profiles.keyboard_with_remap(tkl_keyboard(), "gkey", gkeys(12))
+  for _, variant in ipairs({ gpro.ansi, gpro.iso }) do
+    local bound = {}
+    for _, mapping in ipairs(variant.keys) do
+      if mapping.remap_cid then bound[mapping.key] = mapping.remap_cid end
+    end
+    for n = 1, 12 do
+      h:assert_eq(bound["f" .. n], n, "F" .. n .. " selects G-key " .. n)
+    end
+    h:assert_eq(bound.escape, nil, "keys outside the function row stay unbound")
+  end
+  local partial = profiles.keyboard_with_remap(tkl_keyboard(), "gkey", gkeys(3))
+  for _, mapping in ipairs(partial.ansi.keys) do
+    if mapping.key == "f4" then h:assert_eq(mapping.remap_cid, nil, "F4 is unbound past the G-key count") end
+  end
+  local function bound_f1(keyboard)
+    for _, mapping in ipairs(keyboard.ansi.keys) do
+      if mapping.key == "f1" then return mapping.remap_cid end
+    end
+  end
+  local two_buttons = { { cid = 1 }, { cid = 2 } }
+  h:assert_eq(bound_f1(profiles.keyboard_with_remap(tkl_keyboard(), "gkey", two_buttons)), 1,
+    "a gkey backend binds the function row")
+  h:assert_eq(bound_f1(profiles.keyboard_with_remap(tkl_keyboard(), "spy", two_buttons)), nil,
+    "a backend without control ids leaves the keyboard alone")
+  h:assert_eq(profiles.keyboard_with_remap(nil, "gkey", two_buttons), nil, "a mouse has no keyboard to bind")
+  local function bound_key(keyboard, key)
+    for _, mapping in ipairs(keyboard.ansi.keys) do
+      if mapping.key == key then return mapping.remap_cid end
+    end
+  end
+  local fkc_bound = profiles.keyboard_with_remap(tkl_keyboard(), "fkc", { { cid = 0x0122 }, { cid = 0x014c } })
+  h:assert_eq(bound_key(fkc_bound, "a"), 0x0122, "a full-key-customization keyboard binds keys by control id")
+  h:assert_eq(bound_key(fkc_bound, "escape"), 0x014c, "every documented standard key binds")
+  h:assert_eq(bound_key(fkc_bound, "b"), nil, "keys without a listed control stay unbound")
+  local full_ids = {}
+  for id = 1, 111 do full_ids[#full_ids + 1] = id end
+  for _, id in ipairs({ 153, 155, 156, 157, 158, 180, 181, 182, 183, 184, 185, 186, 187, 188, 210 }) do
+    full_ids[#full_ids + 1] = id
+  end
+  local g915 = profiles.discovered_keyboard(full_ids)
+  local g915_keys = {}
+  for _, mapping in ipairs(g915.ansi.keys) do g915_keys[mapping.led_id] = mapping end
+  h:assert_eq({ g915_keys[153].cell, g915_keys[180].cell }, { { col = 0, row = -1.5 }, { col = 5, row = -1.5 } },
+    "vendor keys fill a row above the keys in LED order")
+  profiles.keyboard_with_remap(g915, "fkc", { { cid = 0x018f }, { cid = 0x00e5 }, { cid = 0x0122 } })
+  h:assert_eq(g915_keys[180].remap_cid, 0x018f, "G1 binds to its G-key control")
+  h:assert_eq(g915_keys[155].remap_cid, 0x00e5, "play binds to its media control")
+  h:assert_eq(g915_keys[153].remap_cid, nil, "a vendor key without a listed control stays unbound")
+  h:assert_eq(g915_keys[1].remap_cid, 0x0122, "standard keys still bind by control id")
+  local layouts = profiles.discovered_keyboard(full_ids)
+  profiles.keyboard_with_remap(layouts, "fkc",
+    { { cid = 0x010b }, { cid = 0x0153 }, { cid = 0x011e }, { cid = 0x0169 }, { cid = 0x016a } })
+  local function bound(variant, key)
+    for _, mapping in ipairs(variant.keys) do if mapping.key == key then return mapping.remap_cid end end
+  end
+  h:assert_eq(bound(layouts.ansi, "equals"), 0x0153, "the equals key binds to its control id")
+  h:assert_eq(bound(layouts.ansi, "backtick"), 0x010b, "the grave key binds to its control id")
+  h:assert_eq(bound(layouts.ansi, "backslash"), 0x011e, "the ANSI backslash key binds to the ANSI id")
+  h:assert_eq(bound(layouts.iso, "backslash"), 0x0169, "the ISO hash key binds to the ISO id")
+  h:assert_eq(bound(layouts.iso, "iso_extra"), 0x016a, "the ISO key next to left shift binds")
+  h:assert_eq(bound(layouts.ansi, "iso_extra"), nil, "the ANSI variant has no ISO key")
+  do
+  local lit = profiles.keyboard_with_remap(profiles.discovered_keyboard(full_ids), "gkey", gkeys(9))
+  local lit_keys = {}
+  for _, mapping in ipairs(lit.ansi.keys) do lit_keys[mapping.led_id] = mapping end
+  h:assert_eq({ lit_keys[180].remap_cid, lit_keys[188].remap_cid, lit_keys[58].remap_cid }, { 1, 9, nil },
+    "G-keys with LEDs of their own bind to their G-key number, leaving the F-row alone")
+  local reprog = profiles.keyboard_with_remap(profiles.discovered_keyboard(full_ids), "reprog", { { cid = 0x00e5 } })
+  for _, mapping in ipairs(reprog.ansi.keys) do
+    if mapping.led_id == 155 then h:assert_eq(mapping.remap_cid, 0x00e5, "a REPROG_CONTROLS keyboard binds media keys") end
+  end
+  end
+  end
 end
 
 local function new_feature_tests(h, t)
@@ -2333,7 +2417,7 @@ return function(h)
   mx_settings_tests(h)
   collectgarbage()
 
-  local dev = h:open({ reads = {
+  local dev = h:open({ pid = 0xc0de, reads = {
     report(0x10, 0xff, 0x00, 0x0a, { 2 }),             -- ROOT -> FEATURE_SET index
     report(0x11, 0xff, 0x02, 0x0a, { 1 }),             -- FEATURE_SET count
     report(0x11, 0xff, 0x02, 0x1a, { 0x10, 0x04 }),    -- UNIFIED_BATTERY
@@ -2350,7 +2434,7 @@ return function(h)
   h:assert_eq(#writes[2].data, 20, "long report is padded to 20 bytes")
   h:assert_eq(writes[3].data[4], 0x1a, "FEATURE_SET getFeature function with software id")
 
-  local kernel_probe = h:open({ reads = {
+  local kernel_probe = h:open({ pid = 0xc0de, reads = {
     report(0x10, 0xff, 0x00, 0x01, { 4 }),
     report(0x10, 0xff, 0x00, 0x0a, { 2 }),
     report(0x11, 0xff, 0x02, 0x0a, { 1 }),
@@ -2375,7 +2459,7 @@ return function(h)
 
   -- The same UNIFIED_BATTERY feature is queried using its enumerated runtime
   -- index.  It reports percentage directly and byte 3 signals charging.
-  local battery_dev = h:open({ reads = {
+  local battery_dev = h:open({ pid = 0xc0de, reads = {
     report(0x10, 0xff, 0x00, 0x0a, { 2 }),
     report(0x11, 0xff, 0x02, 0x0a, { 1 }),
     report(0x11, 0xff, 0x02, 0x1a, { 0x10, 0x04 }),
@@ -2387,7 +2471,7 @@ return function(h)
   h:assert_eq(batteries[1].level, 73, "unified battery percent")
   h:assert_eq(batteries[1].status, "charging", "unified battery charging state")
 
-  local approximate_battery_dev = h:open({ reads = {
+  local approximate_battery_dev = h:open({ pid = 0xc0de, reads = {
     report(0x10, 0xff, 0, 0x0a, { 2 }),
     report(0x11, 0xff, 2, 0x0a, { 1 }),
     report(0x11, 0xff, 2, 0x1a, { 0x10, 4 }),
@@ -2400,7 +2484,7 @@ return function(h)
 
   local function voltage_battery(code, flags, mv)
     mv = mv or 4067
-    local dev = h:open({ reads = {
+    local dev = h:open({ pid = 0xc0de, reads = {
       report(0x10, 0xff, 0, 0x0a, { 2 }),
       report(0x11, 0xff, 2, 0x0a, { 1 }),
       report(0x11, 0xff, 2, 0x1a, { code >> 8, code & 0xff }),
@@ -2430,7 +2514,7 @@ return function(h)
 
   -- ADJUSTABLE_DPI has an explicit list followed by a current-value query.
   -- Setting DPI must use function 0x30 and preserve sensor 0 in byte 5.
-  local dpi_dev = h:open({ reads = {
+  local dpi_dev = h:open({ pid = 0xc0de, reads = {
     report(0x10, 0xff, 0x00, 0x0a, { 2 }),
     report(0x11, 0xff, 0x02, 0x0a, { 2 }),
     report(0x11, 0xff, 0x02, 0x1a, { 0x10, 0x04 }),
@@ -2454,7 +2538,7 @@ return function(h)
   h:assert_eq(dpi_status.available_dpis[1], 400, "DPI list keeps its first exact point")
   h:assert_eq(dpi_status.available_dpis[2], 800, "DPI list keeps its second exact point")
 
-  local default_dpi_dev = h:open({ reads = {
+  local default_dpi_dev = h:open({ pid = 0xc0de, reads = {
     report(0x10, 0xff, 0x00, 0x0a, { 2 }),
     report(0x11, 0xff, 0x02, 0x0a, { 1 }),
     report(0x11, 0xff, 0x02, 0x1a, { 0x22, 0x01 }),
@@ -2469,7 +2553,7 @@ return function(h)
   -- Full daemon state snapshots run every 250 ms. Onboard status must use the
   -- state populated during initialization instead of re-reading the directory
   -- and active-profile flash sectors on every serialization pass.
-  local onboard_dev = h:open({ reads = {
+  local onboard_dev = h:open({ pid = 0xc0de, reads = {
     report(0x10, 0xff, 0x00, 0x0a, { 2 }),
     report(0x11, 0xff, 0x02, 0x0a, { 1 }),
     report(0x11, 0xff, 0x02, 0x1a, { 0x81, 0x00 }),
@@ -2496,7 +2580,7 @@ return function(h)
     }
     for _, reply in ipairs(replies) do dev:queue_read(reply) end
   end
-  local flash_dev = h:open({ reads = {
+  local flash_dev = h:open({ pid = 0xc0de, reads = {
     report(0x10, 0xff, 0x00, 0x0a, { 2 }),
     report(0x11, 0xff, 0x02, 0x0a, { 2 }),
     report(0x11, 0xff, 0x02, 0x1a, { 0x81, 0x00 }),
@@ -2557,7 +2641,7 @@ return function(h)
   h:assert_eq(changed_flash_writes[8].data[9], 3, "profile DPI preserves the requested stage order")
   h:assert_eq(changed_flash_writes[8].data[18], 0x5a, "DPI edit preserves unrelated profile bytes")
 
-  local rom_directory_dev = h:open({ reads = {
+  local rom_directory_dev = h:open({ pid = 0xc0de, reads = {
     report(0x10, 0xff, 0, 0x0a, { 2 }),
     report(0x11, 0xff, 2, 0x0a, { 1 }),
     report(0x11, 0xff, 2, 0x1a, { 0x81, 0 }),
@@ -2582,7 +2666,7 @@ return function(h)
   h:assert_eq(rom_writes[7].data[5], 1, "directory fallback reads ROM bank 0x0100")
   h:assert_eq(rom_writes[9].data[5], 1, "ROM profile remains addressed in the ROM bank")
 
-  local unsupported_onboard = h:open({ reads = {
+  local unsupported_onboard = h:open({ pid = 0xc0de, reads = {
     report(0x10, 0xff, 0, 0x0a, { 2 }),
     report(0x11, 0xff, 2, 0x0a, { 1 }),
     report(0x11, 0xff, 2, 0x1a, { 0x81, 0 }),
@@ -2595,7 +2679,7 @@ return function(h)
   -- A DPI change reads the onboard mode from the same cache. Re-reading it put
   -- a second exchange on the DPI-button path, and one late reply there aborted
   -- the DPI change before its own write ever went out.
-  local host_dpi_dev = h:open({ reads = {
+  local host_dpi_dev = h:open({ pid = 0xc0de, reads = {
     report(0x10, 0xff, 0x00, 0x0a, { 3 }),
     report(0x11, 0xff, 0x03, 0x0a, { 2 }),
     report(0x11, 0xff, 0x03, 0x1a, { 0x81, 0x00 }),   -- ONBOARD_PROFILES
@@ -2616,7 +2700,7 @@ return function(h)
   h:assert_eq(#host_dpi_writes, 1, "a host-mode DPI change is one write")
   h:assert_eq(host_dpi_writes[1].data[4], 0x3a, "the write is setSensorDpi")
 
-  local shift_dev = h:open({ reads = {
+  local shift_dev = h:open({ pid = 0xc0de, reads = {
     report(0x10, 0xff, 0x00, 0x0a, { 3 }),
     report(0x11, 0xff, 0x03, 0x0a, { 2 }),
     report(0x11, 0xff, 0x03, 0x1a, { 0x81, 0x00 }),
@@ -2684,19 +2768,23 @@ return function(h)
   h:assert_eq(mode_switch_writes[1].data[4], 0x1a, "host mode uses setMode")
   h:assert_eq(mode_switch_writes[2].data[4], 0x2a, "timed-out setMode reads mode back")
 
-  -- MOUSE_BUTTON_SPY devices use the native sparse physical-button table and
-  -- seed the same default DPI actions as the former native profile.
-  local mapped_dev = h:open({ pid = 0xc095, reads = {
-    report(0x10, 0xff, 0x00, 0x0a, { 2 }),
-    report(0x11, 0xff, 0x02, 0x0a, { 1 }),
-    report(0x11, 0xff, 0x02, 0x1a, { 0x81, 0x10 }),
-    report(0x11, 0xff, 0x01, 0x3a, { 1, 2, 3, 4, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }), -- remap table
-    report(0x11, 0xff, 0x01, 0x1a, {}), -- start spy
-    report(0x11, 0xff, 0x01, 0x4a, {}), -- remap table per default mapping
-    report(0x11, 0xff, 0x01, 0x4a, {}),
-    report(0x11, 0xff, 0x01, 0x4a, {}),
-  } })
-  h:assert(mapped_dev:initialize(), "G502 X button fixture initializes")
+  local function spy_dev()
+    local dev = h:open({ pid = 0xc0de, reads = {
+      report(0x10, 0xff, 0x00, 0x0a, { 2 }),
+      report(0x11, 0xff, 0x02, 0x0a, { 1 }),
+      report(0x11, 0xff, 0x02, 0x1a, { 0x81, 0x10 }),
+      report(0x11, 0xff, 0x01, 0x0a, { 11 }), -- physical buttons
+      report(0x11, 0xff, 0x01, 0x3a, { 1, 2, 3, 4, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }), -- remap table
+    } })
+    h:assert(dev:initialize(), "spy button fixture initializes")
+    dev:queue_read(report(0x11, 0xff, 0x01, 0x1a, {})) -- start spy
+    for _ = 1, 3 do dev:queue_read(report(0x11, 0xff, 0x01, 0x4a, {})) end
+    for _, cid in ipairs({ 2, 3, 13 }) do
+      dev:set_button_mapping({ cid = cid, base = { type = "dpi_cycle", direction = "up" }, shifted = { type = "native" } })
+    end
+    return dev
+  end
+  local mapped_dev = spy_dev()
   local spy_init = mapped_dev:writes()
   local start_write
   for _, w in ipairs(spy_init) do if w.data[4] == 0x1a and w.data[3] == 0x01 then start_write = w end end
@@ -2708,13 +2796,9 @@ return function(h)
   h:assert_eq(table_write.data[14], 0, "remapped G8 (physical button 10) is suppressed")
   h:assert_eq(table_write.data[15], 0, "remapped G7 (physical button 11) is suppressed")
   local remap = mapped_dev:key_remap_status()
-  h:assert_eq(#remap.buttons, 11, "G502 X exposes only its physical bitmap buttons")
-  h:assert_eq(remap.buttons[1].label, "G9", "G502 X uses native button names")
-  h:assert_eq(remap.buttons[5].label, "Right Click", "G502 X keeps sparse native ordering")
-  h:assert_eq(#remap.mappings, 3, "G502 X seeds every native default mapping")
-  local g8
-  for _, mapping in ipairs(remap.mappings) do if mapping.cid == 2 then g8 = mapping end end
-  h:assert(g8 and g8.base.type == "dpi_cycle", "G502 X G8 defaults to DPI cycle")
+  h:assert_eq(#remap.buttons, 11, "a spy mouse exposes the buttons getNbButtons counts")
+  h:assert_eq({ remap.buttons[1].label, remap.buttons[5].label }, { "Button 9", "Right Click" },
+    "spy buttons keep the sparse physical ordering")
 
   -- Replacing one host action with another leaves the button suppressed and
   -- spying; it must not resend either and wait for a redundant acknowledgement.
@@ -2752,17 +2836,7 @@ return function(h)
 
   -- A button mapped only on the shift layer keeps its native click on the
   -- normal layer; it is suppressed only while the global layer shift is held.
-  local layer_dev = h:open({ pid = 0xc095, reads = {
-    report(0x10, 0xff, 0x00, 0x0a, { 2 }),
-    report(0x11, 0xff, 0x02, 0x0a, { 1 }),
-    report(0x11, 0xff, 0x02, 0x1a, { 0x81, 0x10 }),
-    report(0x11, 0xff, 0x01, 0x3a, { 1, 2, 3, 4, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }),
-    report(0x11, 0xff, 0x01, 0x1a, {}),
-    report(0x11, 0xff, 0x01, 0x4a, {}),
-    report(0x11, 0xff, 0x01, 0x4a, {}),
-    report(0x11, 0xff, 0x01, 0x4a, {}),
-  } })
-  h:assert(layer_dev:initialize(), "layer-shift fixture initializes")
+  local layer_dev = spy_dev()
   local function last_table()
     local writes = layer_dev:writes()
     return writes[#writes]
@@ -2799,11 +2873,8 @@ return function(h)
       report(0x11, 0xff, 0x01, 0x5a, { 0, 1, 1, 0 }),
       report(0x11, 0xff, 0x01, 0x4a, { 0, 1 }),
       report(0x11, 0xff, 0x01, 0x5a, { 0, 0, 0, 0 }),
+      report(0x11, 0xff, 0x02, 0x0a, { 11 }),
       report(0x11, 0xff, 0x02, 0x3a, { 1, 2, 3, 4, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }),
-      report(0x11, 0xff, 0x02, 0x1a, {}), -- start spy
-      report(0x11, 0xff, 0x02, 0x4a, {}), -- remap table per default mapping
-      report(0x11, 0xff, 0x02, 0x4a, {}),
-      report(0x11, 0xff, 0x02, 0x4a, {}),
     } })
   end
   local onboard_mode_dev = onboard_remap_dev(1)
@@ -2811,6 +2882,8 @@ return function(h)
   local onboard_remap = onboard_mode_dev:key_remap_status()
   h:assert(onboard_remap.requires_host_mode, "onboard mouse requires host mode for remap")
   h:assert(not onboard_remap.host_mode_active, "onboard-mode mouse reports host mode inactive")
+  onboard_mode_dev:queue_read(report(0x11, 0xff, 0x02, 0x1a, {}))
+  onboard_mode_dev:queue_read(report(0x11, 0xff, 0x02, 0x4a, {}))
   onboard_mode_dev:set_button_mapping({ cid = 2,
     base = { type = "dpi_cycle", direction = "up" }, shifted = { type = "native" } })
   onboard_mode_dev:clear()
@@ -2911,7 +2984,7 @@ return function(h)
   h:assert_eq(child_writes[1].data[7], 0x5a, "wake ping carries the echo payload byte")
   h:assert_eq(wireless_child:connection_status().connection_type, "wireless", "receiver child reports wireless connection")
 
-  local rate_dev = h:open({ reads = {
+  local rate_dev = h:open({ pid = 0xc0de, reads = {
     report(0x10, 0xff, 0x00, 0x0a, { 2 }),
     report(0x11, 0xff, 0x02, 0x0a, { 1 }),
     report(0x11, 0xff, 0x02, 0x1a, { 0x80, 0x61 }),
@@ -2963,7 +3036,7 @@ return function(h)
   -- EQUALIZER reads its band count/range, frequencies and signed levels.  The
   -- writable custom curve must use function 0x30 with the mandatory 0x02
   -- prefix, mirroring the former native HID++ codec.
-  local eq_dev = h:open({ reads = {
+  local eq_dev = h:open({ pid = 0xc0de, reads = {
     report(0x10, 0xff, 0x00, 0x0a, { 2 }),
     report(0x11, 0xff, 0x02, 0x0a, { 1 }),
     report(0x11, 0xff, 0x02, 0x1a, { 0x83, 0x10 }),
@@ -2990,7 +3063,7 @@ return function(h)
   -- The receiver answers for an absent child in its own HID++ 1.0 code space,
   -- where 0x08 is "unknown device" and not the feature-level "busy" a device
   -- would mean by it. Only the reply class separates them.
-  local err_dev = h:open({ reads = {
+  local err_dev = h:open({ pid = 0xc0de, reads = {
     report(0x10, 0xff, 0x00, 0x0a, { 2 }),
     report(0x11, 0xff, 0x02, 0x0a, { 1 }),
     report(0x11, 0xff, 0x02, 0x1a, { 0x83, 0x10 }),
@@ -3235,7 +3308,7 @@ return function(h)
   end
   h:assert(key_a and key_a.cell.id == "a", "firmware LED 1 maps to the A key")
   h:assert(media_brightness ~= nil, "keyboard layout includes Logitech media keys")
-  h:assert_eq(media_brightness.cell.col, 5.0, "a registered extra key keeps its own cell")
+  h:assert_eq(media_brightness.cell.col, 0.0, "the first vendor key starts the row above the keys")
   h:assert_eq(#keyboard_dev:lighting_descriptor().channels[1].leds, 99,
     "the layout covers exactly the LEDs the firmware advertises")
   local keyboard_lighting = keyboard_dev:lighting_descriptor()
@@ -3305,7 +3378,7 @@ return function(h)
   -- short one to the primary, but a reply is matched wherever it lands.  With a
   -- companion advertised, the short ROOT lookup routes to primary and the long
   -- FEATURE_SET calls to the companion.
-  local comp_dev = h:open({ companion = true, reads = {
+  local comp_dev = h:open({ pid = 0xc0de, companion = true, reads = {
     report(0x10, 0xff, 0x00, 0x0a, { 2 }),
     report(0x11, 0xff, 0x02, 0x0a, { 1 }),
     report(0x11, 0xff, 0x02, 0x1a, { 0x10, 0x04 }),
@@ -3401,7 +3474,7 @@ return function(h)
   h:assert_eq(#g560_light.channels, 4, "G560 has four zones")
   local g560_names = {}
   for _, channel in ipairs(g560_light.channels) do g560_names[channel.id] = channel.name end
-  h:assert_eq(g560_names.zone_2, "Left Primary", "G560 zone names come from its profile")
+  h:assert_eq(g560_names.zone_2, "Left Side", "G560 zones are named from their location")
   local g560_effects = {}
   for _, effect in ipairs(g560_light.native_effects or {}) do g560_effects[effect.id] = true end
   h:assert(g560_effects.off and g560_effects.color_cycle and g560_effects.breathing,
@@ -3551,7 +3624,7 @@ return function(h)
   -- The receiver can still zero a later feature reply once the slot has
   -- enumerated, such as the onboard-profile description; that is the same
   -- sleeping device, rejected so a connection event re-initializes it.
-  local zeroed_onboard = h:open({ reads = {
+  local zeroed_onboard = h:open({ pid = 0xc0de, reads = {
     report(0x10, 0xff, 0x00, 0x0a, { 2 }),
     report(0x11, 0xff, 0x02, 0x0a, { 1 }),
     report(0x11, 0xff, 0x02, 0x1a, { 0x81, 0x00 }), -- ONBOARD_PROFILES
@@ -3600,7 +3673,7 @@ return function(h)
 
   -- A failure that is not the HID++ protocol answering is not an absent device
   -- and must still surface.
-  local broken_dev = h:open({ reads = {} })
+  local broken_dev = h:open({ pid = 0xc0de, reads = {} })
   h:assert(not pcall(function() return broken_dev:initialize() end),
     "a transport failure still fails initialization")
 
@@ -3610,7 +3683,7 @@ return function(h)
   -- device has enumerated its remap backend the deferred press is delivered
   -- via event(). It deliberately shares the requested feature/function and
   -- differs only by software id, pinning full-byte reply matching.
-  local evt_dev = h:open({ reads = {
+  local evt_dev = h:open({ pid = 0xc0de, reads = {
     report(0x10, 0xff, 0x00, 0x0a, { 2 }),                -- ROOT -> FEATURE_SET index 2
     report(0x11, 0xff, 0x02, 0x0a, { 1 }),                -- FEATURE_SET count
     report(0x11, 0xff, 0x02, 0x1a, { 0x1b, 0x04 }),       -- feature[1] = REPROG_CONTROLS_V4
@@ -3645,7 +3718,7 @@ return function(h)
   h:assert_eq(#released, 1, "release notification produces an event() outcome")
   h:assert_eq(released[1].released[1], 0x38, "event() decodes the button release")
 
-  local labeled_dev = h:open({ reads = {
+  local labeled_dev = h:open({ pid = 0xc0de, reads = {
     report(0x10, 0xff, 0x00, 0x0a, { 2 }),
     report(0x11, 0xff, 0x02, 0x0a, { 1 }),
     report(0x11, 0xff, 0x02, 0x1a, { 0x1b, 0x04 }),
@@ -3756,7 +3829,7 @@ return function(h)
   for _, effect in ipairs(sig_dev:lighting_descriptor().native_effects or {}) do
     if effect.id == "signature" then sig_effect = effect end
   end
-  h:assert(sig_effect and sig_effect.name == "Pulsar Point", "G502 X Plus advertises Pulsar Point")
+  h:assert(sig_effect and sig_effect.name == "Signature", "the profile's signature animation is a native effect")
 
   sig_dev:clear()
   sig_dev:queue_read(report(0x11, 0xff, 0x02, 0x5a, {}))
@@ -3881,77 +3954,5 @@ return function(h)
     end
   end
 
-  do
-  local profiles = halod.require("lib.hidpp2.profiles")()
-  local function tkl_keyboard()
-    local ids = {}
-    for id = 1, 111 do if id < 80 or id > 96 then ids[#ids + 1] = id end end
-    return (profiles.discovered_keyboard(ids))
-  end
-  local gpro = tkl_keyboard()
-  profiles.bind_gkeys_to_function_row(gpro, 12)
-  for _, variant in ipairs({ gpro.ansi, gpro.iso }) do
-    local bound = {}
-    for _, mapping in ipairs(variant.keys) do
-      if mapping.remap_cid then bound[mapping.key] = mapping.remap_cid end
-    end
-    for n = 1, 12 do
-      h:assert_eq(bound["f" .. n], n, "F" .. n .. " selects G-key " .. n)
-    end
-    h:assert_eq(bound.escape, nil, "keys outside the function row stay unbound")
-  end
-  local partial = tkl_keyboard()
-  profiles.bind_gkeys_to_function_row(partial, 3)
-  for _, mapping in ipairs(partial.ansi.keys) do
-    if mapping.key == "f4" then h:assert_eq(mapping.remap_cid, nil, "F4 is unbound past the G-key count") end
-  end
-  local function bound_f1(keyboard)
-    for _, mapping in ipairs(keyboard.ansi.keys) do
-      if mapping.key == "f1" then return mapping.remap_cid end
-    end
-  end
-  local two_buttons = { { cid = 1 }, { cid = 2 } }
-  h:assert_eq(bound_f1(profiles.keyboard_with_remap(tkl_keyboard(), "gkey", two_buttons)), 1,
-    "a gkey backend binds the function row")
-  h:assert_eq(bound_f1(profiles.keyboard_with_remap(tkl_keyboard(), "reprog", two_buttons)), nil,
-    "other remap backends leave the keyboard alone")
-  h:assert_eq(profiles.keyboard_with_remap(nil, "gkey", two_buttons), nil, "a mouse has no keyboard to bind")
-  local function bound_key(keyboard, key)
-    for _, mapping in ipairs(keyboard.ansi.keys) do
-      if mapping.key == key then return mapping.remap_cid end
-    end
-  end
-  local fkc_bound = profiles.keyboard_with_remap(tkl_keyboard(), "fkc", { { cid = 0x0122 }, { cid = 0x014c } })
-  h:assert_eq(bound_key(fkc_bound, "a"), 0x0122, "a full-key-customization keyboard binds keys by control id")
-  h:assert_eq(bound_key(fkc_bound, "escape"), 0x014c, "every documented standard key binds")
-  h:assert_eq(bound_key(fkc_bound, "b"), nil, "keys without a listed control stay unbound")
-  local full_ids = {}
-  for id = 1, 111 do full_ids[#full_ids + 1] = id end
-  for _, id in ipairs({ 153, 155, 156, 157, 158, 180, 181, 182, 183, 184, 185, 186, 187, 188, 210 }) do
-    full_ids[#full_ids + 1] = id
-  end
-  local g915 = profiles.discovered_keyboard(full_ids, profiles.device_profile({ match = { pid = 0xc356 } }))
-  local g915_keys = {}
-  for _, mapping in ipairs(g915.ansi.keys) do g915_keys[mapping.led_id] = mapping end
-  h:assert_eq(g915_keys[180].cell, { col = -1.25, row = 1.5 }, "G1 sits left of the number row")
-  h:assert_eq(g915_keys[188].cell, { col = 5.0, row = -1.5 }, "G9 sits above F4")
-  h:assert_eq(g915_keys[155].cell, { col = 20.5, row = 0.0 }, "play sits above the numpad")
-  profiles.keyboard_with_remap(g915, "fkc", { { cid = 0x018f }, { cid = 0x00e5 }, { cid = 0x0122 } })
-  h:assert_eq(g915_keys[180].remap_cid, 0x018f, "G1 binds to its G-key control")
-  h:assert_eq(g915_keys[155].remap_cid, 0x00e5, "play binds to its media control")
-  h:assert_eq(g915_keys[153].remap_cid, nil, "a vendor key without a listed control stays unbound")
-  h:assert_eq(g915_keys[1].remap_cid, 0x0122, "standard keys still bind by control id")
-  local layouts = profiles.discovered_keyboard(full_ids, profiles.device_profile({ match = { pid = 0xc356 } }))
-  profiles.keyboard_with_remap(layouts, "fkc",
-    { { cid = 0x010b }, { cid = 0x0153 }, { cid = 0x011e }, { cid = 0x0169 }, { cid = 0x016a } })
-  local function bound(variant, key)
-    for _, mapping in ipairs(variant.keys) do if mapping.key == key then return mapping.remap_cid end end
-  end
-  h:assert_eq(bound(layouts.ansi, "equals"), 0x0153, "the equals key binds to its control id")
-  h:assert_eq(bound(layouts.ansi, "backtick"), 0x010b, "the grave key binds to its control id")
-  h:assert_eq(bound(layouts.ansi, "backslash"), 0x011e, "the ANSI backslash key binds to the ANSI id")
-  h:assert_eq(bound(layouts.iso, "backslash"), 0x0169, "the ISO hash key binds to the ISO id")
-  h:assert_eq(bound(layouts.iso, "iso_extra"), 0x016a, "the ISO key next to left shift binds")
-  h:assert_eq(bound(layouts.ansi, "iso_extra"), nil, "the ANSI variant has no ISO key")
-  end
+  keyboard_binding_tests(h)
 end

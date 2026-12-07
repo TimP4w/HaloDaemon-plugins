@@ -43,6 +43,8 @@ local EQUALIZER = 0x8310
 local BASS_TONE = 0x8305
 local HIRES_WHEEL = 0x2121
 local BRIGHTNESS_CONTROL = 0x8040
+-- The G560 reports four brightness steps but accepts only these levels.
+local BRIGHTNESS_LEVELS = { [0x0a78] = { 0, 25, 50, 100 } }
 local BATTERY_STATUS = 0x1000
 local EXTENDED_DPI = 0x2202
 local PERSISTENT_REMAP = 0x1c00
@@ -476,7 +478,6 @@ local function receiver_capacity(dev)
 end
 
 local profiles = halod.require("lib.hidpp2.profiles")()
-local device_profile = profiles.device_profile
 local keyboard_with_remap = profiles.keyboard_with_remap
 local discovered_keyboard = profiles.discovered_keyboard
 local onboard_defaults = profiles.onboard_defaults
@@ -772,7 +773,7 @@ local function equalizer_read(dev)
     bands[#bands + 1] = { index = i - 1, label = label, min = min, max = max, step = 1, value = value }
   end
   local presets, selected = {{ id = "custom", label = "Custom", is_custom = true, is_firmware = false }}, 0
-  for _, preset in ipairs(dev.profile.eq_presets or profiles.eq_presets(freqs)) do
+  for _, preset in ipairs(profiles.eq_presets(freqs)) do
     if #preset.bands == count then
       presets[#presets + 1] = { id = preset.id, label = preset.label, is_custom = false,
         is_firmware = false, bands = preset.bands }
@@ -884,7 +885,7 @@ local restore_profile = onboard.restore_profile
 local set_signature = onboard.set_signature
 local remap = halod.require("lib.hidpp2.remap")({
   bytes = bytes, request = request, feature = feature, direct = DIRECT, sender = sender,
-  spy_button = profiles.spy_button, reprog_controls_v4 = REPROG_CONTROLS_V4, gkey = GKEY,
+  spy_button = profiles.spy_button, spy_label = profiles.spy_label, reprog_controls_v4 = REPROG_CONTROLS_V4, gkey = GKEY,
   mouse_button_spy = MOUSE_BUTTON_SPY,
   full_key_customization = FULL_KEY_CUSTOMIZATION, control_list = CONTROL_LIST,
   fkc = fkc, write_fkc_presets = write_fkc_presets,
@@ -991,8 +992,6 @@ local function describe_device(dev)
   end
   local features = walk.features
   dev.hidpp = { devnum = devnum, features = features, versions = walk.versions }
-  local profile = device_profile(dev)
-  dev.profile = profile
   local layout
   local name = read_name(dev, devnum, features) or UNNAMED_DEVICE
   local identity = device_identity(dev, devnum, features)
@@ -1012,13 +1011,11 @@ local function describe_device(dev)
     end
   end
   local function per_key_channel(led_ids)
-    local keyboard, form_factor = discovered_keyboard(led_ids, profile)
+    local keyboard, form_factor = discovered_keyboard(led_ids)
     if keyboard then
       layout = keyboard_layout(dev)
       keyboard.detected_language = layout
-      if profile.gkeys_on_function_row or dev.remap.backend == "fkc" then
-        keyboard_with_remap(keyboard, dev.remap.backend, dev.remap.buttons)
-      end
+      keyboard_with_remap(keyboard, dev.remap.backend, dev.remap.buttons)
       result.keyboard = keyboard
       capability("keyboard_layout")
     end
@@ -1079,7 +1076,7 @@ local function describe_device(dev)
     if count > 0 then
       local static_slots, effect_slots, locations = rgb_static_slots(dev, features[RGB_EFFECTS], count)
       local led_ids = has(features, PER_KEY_LIGHTING_V2)
-        and discover_per_key_ids(dev, features[PER_KEY_LIGHTING_V2], profile.led_order) or {}
+        and discover_per_key_ids(dev, features[PER_KEY_LIGHTING_V2]) or {}
       local wire = #led_ids > 0 and "per_key" or "rgb_effects"
       local native, native_descriptors = resolve_native_effects(effect_slots)
       dev.lighting = { wire = wire, channels = count, static_slots = static_slots,
@@ -1096,7 +1093,7 @@ local function describe_device(dev)
       -- LED records, not in the RGB_EFFECTS table.
       if dev.onboard and dev.onboard.signature_active then
         native_descriptors[#native_descriptors + 1] = {
-          id = "signature", name = profile.signature_name or "Signature",
+          id = "signature", name = "Signature",
           params = {{ id = "brightness", label = "Brightness",
             kind = { kind = "range", min = 1, max = 100, step = 1 }, default = 100 }},
         }
@@ -1107,7 +1104,7 @@ local function describe_device(dev)
       if signature then
         local p = signature.params
         native_descriptors[#native_descriptors + 1] = {
-          id = "signature", name = profile.signature_name or "Signature",
+          id = "signature", name = "Signature",
           params = {
             { id = "color1", label = "Primary Color", kind = { kind = "color" },
               default = { r = p[1], g = p[2], b = p[3] } },
@@ -1129,7 +1126,7 @@ local function describe_device(dev)
     local count = request(dev, devnum, features[COLOR_LED_EFFECTS], 0x00):byte(1) or 0
     if count > 0 then
       local channels, static_slots, effect_slots =
-        color_led_zones(dev, features[COLOR_LED_EFFECTS], count, profile.zone_names)
+        color_led_zones(dev, features[COLOR_LED_EFFECTS], count)
       local native, native_descriptors = resolve_native_effects(effect_slots)
       dev.lighting = { wire = "color_led", channels = count, static_slots = static_slots,
         effect_slots = effect_slots, native = native, led_ids = {} }
@@ -1139,7 +1136,7 @@ local function describe_device(dev)
       capability("lighting")
     end
   elseif has(features, PER_KEY_LIGHTING_V2) then
-    local led_ids = discover_per_key_ids(dev, features[PER_KEY_LIGHTING_V2], profile.led_order)
+    local led_ids = discover_per_key_ids(dev, features[PER_KEY_LIGHTING_V2])
     if #led_ids > 0 then
       dev.lighting = { wire = "per_key", channels = 1, static_slots = { 0 }, led_ids = led_ids }
       result.channels = { per_key_channel(led_ids) }
@@ -1155,7 +1152,7 @@ local function describe_device(dev)
   if has(features, BASS_TONE) then
     local level = feature(dev, BASS_TONE, 0x00):byte(1) or 0
     dev.bass_tone = true
-    declare("ranges", { key = "bass_tone", label = profile.bass_label or "Bass", min = 0, max = 100, step = 1,
+    declare("ranges", { key = "bass_tone", label = "Bass", min = 0, max = 100, step = 1,
       default = level, category = "Audio" }, level)
   end
   -- Only the audio products' vendor collection lacks a short report, so the
@@ -1205,7 +1202,7 @@ local function describe_device(dev)
     local exposed, defaults = {}, {}
     for _, button in ipairs(remap_list) do exposed[button.cid] = true end
     local spy_profile = dev.remap.backend == "spy" and dev.onboard and dev.onboard.profile
-    for _, mapping in ipairs(profile.defaults or onboard_defaults(spy_profile, buttons)) do
+    for _, mapping in ipairs(onboard_defaults(spy_profile, buttons)) do
       if exposed[mapping.cid] then defaults[#defaults + 1] = mapping end
     end
     -- Firmware ignores per-control divert while a mouse is in onboard mode;
@@ -1670,8 +1667,7 @@ callbacks = {
       feature(dev, SIDETONE, 0x10, bytes(math.max(0, math.min(100, value))))
     elseif key == "brightness" then
       local level = math.max(0, math.min(0xffff, value))
-      -- Some firmware accepts only discrete levels (G560: 0/25/50/100).
-      local levels = dev.profile and dev.profile.brightness_levels
+      local levels = BRIGHTNESS_LEVELS[dev.match.pid]
       if levels then
         local best = levels[1]
         for _, candidate in ipairs(levels) do

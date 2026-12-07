@@ -60,7 +60,7 @@ The LIGHTSPEED headsets and speakers, and devices paired directly over Bluetooth
 
 ### Which nodes the plugin drives
 
-`plugin.yaml` lists receivers and a few products by product ID, then four vendor-wide entries for every other Logitech node exposing a HID++ collection: `0xFF00`/`1` (USB, wired and Bluetooth classic), `0xFF43`/`0x0202` (Bluetooth Low Energy, headsets, speakers), `0xFF43`/`0x0602` and `0xFF43`/`0x1A02` (wired gaming keyboards, the MX Creative Keypad). The daemon gives a node to an entry naming its product ID before any vendor-wide entry, in this plugin or another one, so a receiver or listed product never lands on a vendor-wide entry and a plugin for one product gets its node ahead of this one. The vendor-wide entries match one collection per interface: the long-report companion `0xFF00`/`2` and the receiver's DJ collection `0xFF00`/`4` match none of them.
+`plugin.yaml` lists receivers and the G560 (whose lighting writes are paced at 1500 B/s) by product ID, then four vendor-wide entries for every other Logitech node exposing a HID++ collection: `0xFF00`/`1` (USB, wired and Bluetooth classic), `0xFF43`/`0x0202` (Bluetooth Low Energy, headsets, speakers), `0xFF43`/`0x0602` and `0xFF43`/`0x1A02` (wired gaming keyboards, the MX Creative Keypad). The daemon gives a node to an entry naming its product ID before any vendor-wide entry, in this plugin or another one, so a receiver or listed product never lands on a vendor-wide entry and a plugin for one product gets its node ahead of this one. The vendor-wide entries match one collection per interface: the long-report companion `0xFF00`/`2` and the receiver's DJ collection `0xFF00`/`4` match none of them.
 
 Every entry declares `event_report_ids: [0x10, 0x11]`, so on a node that also carries user input (a Bluetooth keyboard or mouse whose single node carries typing, pointer and HID++ reports) only HID++ reports reach the plugin. Independently, `dispatch` and `event_source` treat a report as HID++ only when its first byte is `0x10` with at least 7 bytes or `0x11` with at least 20; any other report is never taken as a reply and never routed to a receiver child.
 
@@ -148,6 +148,7 @@ Reports that no request claims reach `event_source`, which routes them before `e
 | --- | --- | --- |
 | BATTERY_STATUS (`0x1000`) | function `0x00` | getBatteryLevelStatus |
 | BACKLIGHT2 (`0x1982`) | function `0x00` | getBacklightConfig and getBacklightInfo |
+| ILLUMINATION (`0x1990`) | functions `0x00`, `0x10`, `0x20` | getIllumination, getBrightness and getColorTemperature |
 | EXTENDED_ADJUSTABLE_DPI (`0x2202`) | function `0x00` | getSensorDpiParameters for sensor 0 |
 | FN_INVERSION_WITH_DEFAULT_STATE (`0x40A2`) | function `0x10` | getGlobalFnInversion |
 | FN_INVERSION_MULTI_HOST (`0x40A3`) | any long report | getGlobalFnInversion for host `0xFF` |
@@ -155,6 +156,7 @@ Reports that no request claims reach `event_source`, which routes them before `e
 | DISABLE_KEYS (`0x4521`) | function `0x20` | getDisabledKeys |
 | DUAL_PLATFORM (`0x4530`) | function `0x00` | getPlatform |
 | MULTI_PLATFORM (`0x4531`) | any report | getFeatureInfos |
+| SOLAR_DASHBOARD (`0x4301`) | functions `0x00`, `0x10`, `0x20` | none: the report carries the battery and light level |
 | EXT_REPORT_RATE (`0x8061`) | function `0x00` | getReportRate for the device's connection type |
 
 A report on one of these features from another software ID is a reply to another application, which may have changed the setting, so any function triggers the same re-read. Re-read ranges and choices reach the host through `read_status`, which returns the cached values without a request; booleans reach it through `get_booleans`.

@@ -152,15 +152,7 @@ local function static_record(color)
   return 0x01, { color.r or 0, color.g or 0, color.b or 0, 0x02, 0, 0, 0, 0, 0, 0 }
 end
 
-local function ordered_led_ids(ids, preferred)
-  if not preferred then table.sort(ids); return ids end
-  local present, out = {}, {}
-  for _, id in ipairs(ids) do present[id] = true end
-  for _, id in ipairs(preferred) do if present[id] then out[#out + 1] = id end end
-  return #out > 0 and out or ids
-end
-
-local function discover_per_key_ids(dev, index, preferred)
+local function discover_per_key_ids(dev, index)
   local ids = {}
   for page = 0, 2 do
     local reply = request(dev, dev.hidpp.devnum, index, 0x00, bytes(0, page, 0))
@@ -171,7 +163,8 @@ local function discover_per_key_ids(dev, index, preferred)
       if id > 0 and id <= 255 and (byte & (1 << (bit % 8))) ~= 0 then ids[#ids + 1] = id end
     end
   end
-  return ordered_led_ids(ids, preferred)
+  table.sort(ids)
+  return ids
 end
 
 -- Returns the static slot per zone (1-based) and, per zone id, a map of
@@ -207,7 +200,7 @@ end
 
 -- Returns channels, the static slot per zone (1-based) and, per zone id, a
 -- map of firmware effect id -> slot.
-local function color_led_zones(dev, index, count, zone_names)
+local function color_led_zones(dev, index, count)
   local channels, slots, effect_slots = {}, {}, {}
   for zone = 0, count - 1 do
     local info = request(dev, dev.hidpp.devnum, index, 0x10, bytes(zone, 0xff, 0))
@@ -222,7 +215,7 @@ local function color_led_zones(dev, index, count, zone_names)
       if effect_slots[actual][id] == nil then effect_slots[actual][id] = slot end
     end
     channels[#channels + 1] = { id = "zone_" .. actual,
-      name = zone_names and zone_names[actual] or known(dev, "LED zone location", COLOR_ZONE_NAMES, location, "Unknown"),
+      name = known(dev, "LED zone location", COLOR_ZONE_NAMES, location, "Unknown"),
       topology = "linear", led_count = 1 }
     slots[#slots + 1] = static
   end

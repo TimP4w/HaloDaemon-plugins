@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 id: logitech
 name: Logitech HID++
-version: 1.7.0
+version: 1.8.0
 api: "1.1"
 license: GPL-3.0-or-later
 description: Logitech HID++ mice, keyboards, headsets, speakers and receivers.
@@ -13,22 +13,6 @@ platforms: [linux, windows]
 capabilities: [lighting, battery, connection, dpi, controls, key_remap, keyboard_layout, onboard_profiles, pairing, equalizer]
 dynamic_children: true
 devices:
-  - vendor: Logitech
-    model: G502 X Plus
-    type: mouse
-    match: { hid: { vid: 0x046d, pid: 0xc095, interface: 2, usage_page: 0xff00, usage: 1, max_bytes_per_sec: 2000, event_report_ids: [0x10, 0x11] } }
-  - vendor: Logitech
-    model: G502 Hero
-    type: mouse
-    match: { hid: { vid: 0x046d, pid: 0xc08b, interface: 1, usage_page: 0xff00, usage: 1, max_bytes_per_sec: 2000, event_report_ids: [0x10, 0x11] } }
-  - vendor: Logitech
-    model: G PRO X TKL
-    type: keyboard
-    match: { hid: { vid: 0x046d, pid: 0xc352, interface: 2, usage_page: 0xff00, usage: 1, max_bytes_per_sec: 2000, event_report_ids: [0x10, 0x11] } }
-  - vendor: Logitech
-    model: G915 X LIGHTSPEED
-    type: keyboard
-    match: { hid: { vid: 0x046d, pid: 0xc356, interface: 2, usage_page: 0xff00, usage: 1, max_bytes_per_sec: 2000, event_report_ids: [0x10, 0x11] } }
   - vendor: Logitech
     model: Unifying Receiver
     type: dongle
@@ -60,33 +44,10 @@ devices:
     capabilities: [pairing]
     match: { hid: { vid: 0x046d, pid: 0xc548, usage_page: 0xff00, usage: 1, max_bytes_per_sec: 4000, event_report_ids: [0x10, 0x11] } }
   - vendor: Logitech
-    model: PRO X Wireless
-    type: headset
-    match: { hid: { vid: 0x046d, pid: 0x0aba, interface: 3, usage_page: 0xff43, usage: 0x0202, event_report_ids: [0x10, 0x11] } }
-  - vendor: Logitech
-    model: PRO X 2 LIGHTSPEED
-    type: headset
-    match: { hid: { vid: 0x046d, pid: 0x0af7, interface: 3, usage_page: 0xff43, usage: 0x0202, event_report_ids: [0x10, 0x11] } }
-  - vendor: Logitech
-    model: G733 LIGHTSPEED
-    type: headset
-    match: { hid: { vid: 0x046d, pids: [0x0ab5, 0x0afe], interface: 3, usage_page: 0xff43, usage: 0x0202, event_report_ids: [0x10, 0x11] } }
-  - vendor: Logitech
-    model: G535 LIGHTSPEED
-    type: headset
-    match: { hid: { vid: 0x046d, pid: 0x0ac4, interface: 3, usage_page: 0xff43, usage: 0x0202, event_report_ids: [0x10, 0x11] } }
-  - vendor: Logitech
-    model: G935
-    type: headset
-    match: { hid: { vid: 0x046d, pid: 0x0a87, interface: 3, usage_page: 0xff43, usage: 0x0202, event_report_ids: [0x10, 0x11] } }
-  - vendor: Logitech
     model: G560
     type: speaker
+    # Paced below the vendor-wide entry: its lighting writes are throttled at 1500 B/s.
     match: { hid: { vid: 0x046d, pid: 0x0a78, interface: 2, usage_page: 0xff43, usage: 0x0202, max_bytes_per_sec: 1500, event_report_ids: [0x10, 0x11] } }
-  - vendor: Logitech
-    model: G533
-    type: headset
-    match: { hid: { vid: 0x046d, pid: 0x0a66, interface: 3, usage_page: 0xff43, usage: 0x0202, event_report_ids: [0x10, 0x11] } }
   - vendor: Logitech
     model: Logitech device
     type: other

@@ -5,7 +5,7 @@
 
 return function(api)
 local bytes, request, feature = api.bytes, api.request, api.feature
-local DIRECT, sender, spy_button = api.direct, api.sender, api.spy_button
+local DIRECT, sender, spy_button, spy_label = api.direct, api.sender, api.spy_button, api.spy_label
 local REPROG_CONTROLS_V4 = api.reprog_controls_v4
 local GKEY, MOUSE_BUTTON_SPY = api.gkey, api.mouse_button_spy
 local FKC, CONTROL_LIST = api.full_key_customization, api.control_list
@@ -54,14 +54,14 @@ local function remap_buttons(dev)
     for i = 1, math.min(count, 16) do buttons[#buttons + 1] = { cid = i, label = "G" .. i, divertable = true, group = 0 } end
   elseif features[MOUSE_BUTTON_SPY] then
     backend = "spy"
-    local labels = dev.profile.buttons
-    local count = 0
-    if not labels then count = math.min(request(dev, devnum, features[MOUSE_BUTTON_SPY], 0x00):byte(1) or 0, 16) end
+    local count = math.min(request(dev, devnum, features[MOUSE_BUTTON_SPY], 0x00):byte(1) or 0, 16)
+    local onboard = dev.onboard and dev.onboard.profile
     for cid = 1, 16 do
       local button = spy_button(cid)
-      local label = labels and labels[cid]
-      if not labels and button <= count then label = SPY_SLOT_NAMES[button - 1] or ("Button " .. button) end
-      if label then buttons[#buttons + 1] = { cid = cid, label = label, divertable = true, group = 0 } end
+      if button <= count then
+        local label = SPY_SLOT_NAMES[button - 1] or spy_label(onboard, button) or ("Button " .. button)
+        buttons[#buttons + 1] = { cid = cid, label = label, divertable = true, group = 0 }
+      end
     end
   elseif features[FKC] and features[CONTROL_LIST] then
     backend = "fkc"
