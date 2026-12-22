@@ -21,6 +21,10 @@ on:
         type: boolean
         default: false
 
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+
 jobs:
   plugin-test:
     runs-on: ubuntu-latest
@@ -30,30 +34,62 @@ jobs:
         with:
           path: plugins
 
-      - name: Check out HaloDaemon
-        uses: actions/checkout@v4
-        with:
-          repository: TimP4w/HaloDaemon
-          ref: main
-          path: halodaemon
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-
+      # The harness links libpipewire, so this is needed even with cached tools.
       - name: Install system dependencies
         run: |
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends \
             libpipewire-0.3-dev libudev-dev
 
+      - name: Resolve the HaloDaemon revision
+        id: halod
+        run: |
+          set -euo pipefail
+          sha=$(git ls-remote https://github.com/TimP4w/HaloDaemon refs/heads/main | cut -f1)
+          test -n "$sha"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "key=plugin-tools-${ImageOS:-linux}-$sha" >> "$GITHUB_OUTPUT"
+
+      # The tools depend only on the daemon revision, so each one is built once.
+      - name: Restore the plugin tools
+        id: tools
+        uses: actions/cache/restore@v4
+        with:
+          path: tools
+          key: ${{ steps.halod.outputs.key }}
+
+      - name: Check out HaloDaemon
+        if: steps.tools.outputs.cache-hit != 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: TimP4w/HaloDaemon
+          ref: ${{ steps.halod.outputs.sha }}
+          path: halodaemon
+
+      - name: Install Rust
+        if: steps.tools.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@stable
+
       - name: Cache cargo
+        if: steps.tools.outputs.cache-hit != 'true'
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: halodaemon/src
 
-      - name: Build halod plugin-test harness
-        run: cargo build -p halod --features plugin-test
+      - name: Build the plugin tools
+        if: steps.tools.outputs.cache-hit != 'true'
         working-directory: halodaemon/src
+        run: |
+          cargo build -p halod -p halod-plugin-signing --features halod/plugin-test
+          mkdir "$GITHUB_WORKSPACE/tools"
+          cp target/debug/halod target/debug/halod-plugin-signing "$GITHUB_WORKSPACE/tools/"
+
+      - name: Save the plugin tools
+        if: steps.tools.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: tools
+          key: ${{ steps.halod.outputs.key }}
 
       - name: Check protocol docs and the license notice
         run: |
@@ -80,7 +116,7 @@ jobs:
             echo "$CATALOG_URL is not published yet; building without a previous catalog"
             args=(--bootstrap)
           fi
-          cargo run --manifest-path halodaemon/src/Cargo.toml -p halod-plugin-signing -- \
+          tools/halod-plugin-signing \
             catalog plugins --out "$RUNNER_TEMP/catalog" --name "dry run" "${args[@]}"
 
       - name: Run halod plugin-test on every package with a test.lua
@@ -92,7 +128,7 @@ jobs:
             [ -f "$dir/plugin.yaml" ] || continue
             [ -f "$dir/test.lua" ] || { echo "$dir: no test.lua — skipping"; continue; }
             echo "::group::$dir"
-            ../halodaemon/src/target/debug/halod plugin-test "$dir" || status=1
+            ../tools/halod plugin-test "$dir" || status=1
             echo "::endgroup::"
           done
           exit $status
