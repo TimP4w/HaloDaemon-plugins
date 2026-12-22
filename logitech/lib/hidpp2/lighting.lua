@@ -6,6 +6,7 @@ local bytes, packet = api.bytes, api.packet
 local request, feature = api.request, api.feature
 local send_feature_packets, retry, pm = api.send_feature_packets, api.retry, api.pm
 local SW_ID = api.sw_id
+local known, sender = api.known, api.sender
 local RGB_EFFECTS = api.rgb_effects
 local COLOR_LED_EFFECTS = api.color_led_effects
 local PER_KEY_LIGHTING_V2 = api.per_key_lighting_v2
@@ -151,15 +152,7 @@ local function static_record(color)
   return 0x01, { color.r or 0, color.g or 0, color.b or 0, 0x02, 0, 0, 0, 0, 0, 0 }
 end
 
-local function ordered_led_ids(ids, preferred)
-  if not preferred then table.sort(ids); return ids end
-  local present, out = {}, {}
-  for _, id in ipairs(ids) do present[id] = true end
-  for _, id in ipairs(preferred) do if present[id] then out[#out + 1] = id end end
-  return #out > 0 and out or ids
-end
-
-local function discover_per_key_ids(dev, index, preferred)
+local function discover_per_key_ids(dev, index)
   local ids = {}
   for page = 0, 2 do
     local reply = request(dev, dev.hidpp.devnum, index, 0x00, bytes(0, page, 0))
@@ -170,15 +163,17 @@ local function discover_per_key_ids(dev, index, preferred)
       if id > 0 and id <= 255 and (byte & (1 << (bit % 8))) ~= 0 then ids[#ids + 1] = id end
     end
   end
-  return ordered_led_ids(ids, preferred)
+  table.sort(ids)
+  return ids
 end
 
 -- Returns the static slot per zone (1-based) and, per zone id, a map of
 -- firmware effect id -> slot.
 local function rgb_static_slots(dev, index, count)
-  local slots, effect_slots = {}, {}
+  local slots, effect_slots, locations = {}, {}, {}
   for zone = 0, count - 1 do
     local info = request(dev, dev.hidpp.devnum, index, 0x00, bytes(zone, 0xff, 0))
+    locations[zone] = ((info:byte(3) or 0) << 8) | (info:byte(4) or 0)
     local effect_count, static = info:byte(5) or 0, 0
     effect_slots[zone] = {}
     for slot = 0, effect_count - 1 do
@@ -189,7 +184,7 @@ local function rgb_static_slots(dev, index, count)
     end
     slots[zone + 1] = static
   end
-  return slots, effect_slots
+  return slots, effect_slots, locations
 end
 
 local COLOR_ZONE_NAMES = {
@@ -198,9 +193,14 @@ local COLOR_ZONE_NAMES = {
   [9] = "Primary 4", [10] = "Primary 5", [11] = "Primary 6",
 }
 
+local function zone_name(dev, location)
+  if location == 0 then return nil end
+  return known(dev, "LED zone location", COLOR_ZONE_NAMES, location)
+end
+
 -- Returns channels, the static slot per zone (1-based) and, per zone id, a
 -- map of firmware effect id -> slot.
-local function color_led_zones(dev, index, count, zone_names)
+local function color_led_zones(dev, index, count)
   local channels, slots, effect_slots = {}, {}, {}
   for zone = 0, count - 1 do
     local info = request(dev, dev.hidpp.devnum, index, 0x10, bytes(zone, 0xff, 0))
@@ -215,7 +215,7 @@ local function color_led_zones(dev, index, count, zone_names)
       if effect_slots[actual][id] == nil then effect_slots[actual][id] = slot end
     end
     channels[#channels + 1] = { id = "zone_" .. actual,
-      name = (zone_names and zone_names[actual]) or COLOR_ZONE_NAMES[location] or "Unknown",
+      name = known(dev, "LED zone location", COLOR_ZONE_NAMES, location, "Unknown"),
       topology = "linear", led_count = 1 }
     slots[#slots + 1] = static
   end
@@ -393,17 +393,17 @@ end
 local function idle_off_after_sleep_timeout(dev)
   local ok, timers = pcall(feature, dev, RGB_EFFECTS, 0x70, bytes(0))
   if not ok or #timers < 7 then return end
-  local idle_hi, idle_lo, sleep_hi, sleep_lo = timers:byte(4, 7)
+  local flags_hi, flags_lo, idle_hi, idle_lo, sleep_hi, sleep_lo = timers:byte(2, 7)
   local sleep = (sleep_hi << 8) | sleep_lo
   if sleep == 0 or sleep == 0xffff or (idle_hi == sleep_hi and idle_lo == sleep_lo) then return end
-  dev.lighting.saved_timers = { idle_hi, idle_lo, sleep_hi, sleep_lo }
-  pcall(feature, dev, RGB_EFFECTS, 0x70, bytes(1, 0, 0, sleep_hi, sleep_lo, sleep_hi, sleep_lo))
+  dev.lighting.saved_timers = { flags_hi, flags_lo, idle_hi, idle_lo, sleep_hi, sleep_lo }
+  pcall(feature, dev, RGB_EFFECTS, 0x70, bytes(1, flags_hi, flags_lo, sleep_hi, sleep_lo, sleep_hi, sleep_lo))
 end
 
 local function restore_power_timers(dev)
   local saved = dev.lighting.saved_timers
   dev.lighting.saved_timers, dev.lighting.power_configured = nil, nil
-  if saved then pcall(feature, dev, RGB_EFFECTS, 0x70, bytes(1, 0, 0, table.unpack(saved))) end
+  if saved then pcall(feature, dev, RGB_EFFECTS, 0x70, bytes(1, table.unpack(saved))) end
 end
 
 local function enter_host_mode(dev)
@@ -447,7 +447,7 @@ end
 
 local function user_activity_report(dev, report)
   if not dev.lighting or not dev.lighting.claimed_at then return nil end
-  if report:byte(2) ~= dev.hidpp.devnum or report:byte(3) ~= dev.hidpp.features[RGB_EFFECTS]
+  if sender(dev, report) ~= dev.hidpp.devnum or report:byte(3) ~= dev.hidpp.features[RGB_EFFECTS]
       or report:byte(4) ~= 0x10 then
     return nil
   end
@@ -468,6 +468,7 @@ return {
   static_record = static_record,
   discover_per_key_ids = discover_per_key_ids,
   rgb_static_slots = rgb_static_slots,
+  zone_name = zone_name,
   color_led_zones = color_led_zones,
   write_per_key_frame = write_per_key_frame,
   write_per_key_pairs = write_per_key_pairs,

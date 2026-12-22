@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 id: logitech
 name: Logitech HID++
-version: 1.2.3
-api: "1.0"
+version: 1.8.0
+api: "1.1"
 license: GPL-3.0-or-later
 description: Logitech HID++ mice, keyboards, headsets, speakers and receivers.
 translations:
@@ -14,31 +14,20 @@ capabilities: [lighting, battery, connection, dpi, controls, key_remap, keyboard
 dynamic_children: true
 devices:
   - vendor: Logitech
-    model: G502 X Plus
-    type: mouse
-    match: { hid: { vid: 0x046d, pid: 0xc095, interface: 2, usage_page: 0xff00, usage: 1, max_bytes_per_sec: 2000 } }
-  - vendor: Logitech
-    model: G502 Hero
-    type: mouse
-    match: { hid: { vid: 0x046d, pid: 0xc08b, interface: 1, usage_page: 0xff00, usage: 1, max_bytes_per_sec: 2000 } }
-  - vendor: Logitech
-    model: G PRO X TKL
-    type: keyboard
-    match: { hid: { vid: 0x046d, pid: 0xc352, interface: 2, usage_page: 0xff00, usage: 1, max_bytes_per_sec: 2000 } }
-  - vendor: Logitech
-    model: G915 X LIGHTSPEED
-    type: keyboard
-    match: { hid: { vid: 0x046d, pid: 0xc356, interface: 2, usage_page: 0xff00, usage: 1, max_bytes_per_sec: 2000 } }
-  - vendor: Logitech
     model: Unifying Receiver
     type: dongle
     capabilities: [pairing]
-    match: { hid: { vid: 0x046d, pids: [0xc52b, 0xc532], interface: 2, usage_page: 0xff00, usage: 1, max_bytes_per_sec: 4000 } }
+    match: { hid: { vid: 0x046d, pids: [0xc52b, 0xc532], interface: 2, usage_page: 0xff00, usage: 1, max_bytes_per_sec: 4000, event_report_ids: [0x10, 0x11] } }
   - vendor: Logitech
     model: Nano Receiver
     type: dongle
     capabilities: [pairing]
-    match: { hid: { vid: 0x046d, pids: [0xc518, 0xc51a, 0xc51b, 0xc521, 0xc525, 0xc526, 0xc52e, 0xc52f, 0xc531, 0xc534, 0xc535, 0xc537], interface: 1, usage_page: 0xff00, usage: 1, max_bytes_per_sec: 4000 } }
+    match: { hid: { vid: 0x046d, pids: [0xc518, 0xc51a, 0xc51b, 0xc521, 0xc525, 0xc526, 0xc52e, 0xc52f, 0xc531, 0xc534, 0xc535, 0xc537], interface: 1, usage_page: 0xff00, usage: 1, max_bytes_per_sec: 4000, event_report_ids: [0x10, 0x11] } }
+  - vendor: Logitech
+    model: Nano Receiver
+    type: dongle
+    capabilities: [pairing]
+    match: { hid: { vid: 0x046d, pid: 0xc53e, usage_page: 0xff00, usage: 1, max_bytes_per_sec: 4000, event_report_ids: [0x10, 0x11] } }
   - vendor: Logitech
     model: LIGHTSPEED Receiver
     type: dongle
@@ -48,40 +37,38 @@ devices:
     # (usage page FF00 / usage 1), never the long-report col02 collection.
     # Pacing (max_bytes_per_sec) is the aggregate ceiling for the mouse+keyboard
     # sharing this receiver: unpaced per-key frames stall the receiver.
-    match: { hid: { vid: 0x046d, pids: [0xc539, 0xc53a, 0xc53d, 0xc53f, 0xc541, 0xc545, 0xc547, 0xc54d], interface: 2, usage_page: 0xff00, usage: 1, max_bytes_per_sec: 4000 } }
+    match: { hid: { vid: 0x046d, pids: [0xc539, 0xc53a, 0xc53d, 0xc53f, 0xc541, 0xc545, 0xc547, 0xc54d], interface: 2, usage_page: 0xff00, usage: 1, max_bytes_per_sec: 4000, event_report_ids: [0x10, 0x11] } }
   - vendor: Logitech
-    model: PRO X Wireless
-    type: headset
-    match: { hid: { vid: 0x046d, pid: 0x0aba, interface: 3, usage_page: 0xff43, usage: 0x0202 } }
-  - vendor: Logitech
-    model: PRO X 2 LIGHTSPEED
-    type: headset
-    match: { hid: { vid: 0x046d, pid: 0x0af7, interface: 3, usage_page: 0xff43, usage: 0x0202 } }
-  - vendor: Logitech
-    model: G733 LIGHTSPEED
-    type: headset
-    match: { hid: { vid: 0x046d, pids: [0x0ab5, 0x0afe], interface: 3, usage_page: 0xff43, usage: 0x0202 } }
-  - vendor: Logitech
-    model: G535 LIGHTSPEED
-    type: headset
-    match: { hid: { vid: 0x046d, pid: 0x0ac4, interface: 3, usage_page: 0xff43, usage: 0x0202 } }
-  - vendor: Logitech
-    model: G935
-    type: headset
-    match: { hid: { vid: 0x046d, pid: 0x0a87, interface: 3, usage_page: 0xff43, usage: 0x0202 } }
+    model: Logi Bolt Receiver
+    type: dongle
+    capabilities: [pairing]
+    match: { hid: { vid: 0x046d, pid: 0xc548, usage_page: 0xff00, usage: 1, max_bytes_per_sec: 4000, event_report_ids: [0x10, 0x11] } }
   - vendor: Logitech
     model: G560
     type: speaker
-    match: { hid: { vid: 0x046d, pid: 0x0a78, interface: 2, usage_page: 0xff43, usage: 0x0202, max_bytes_per_sec: 1500 } }
+    # Paced below the vendor-wide entry: its lighting writes are throttled at 1500 B/s.
+    match: { hid: { vid: 0x046d, pid: 0x0a78, interface: 2, usage_page: 0xff43, usage: 0x0202, max_bytes_per_sec: 1500, event_report_ids: [0x10, 0x11] } }
   - vendor: Logitech
-    model: G533
-    type: headset
-    match: { hid: { vid: 0x046d, pid: 0x0a66, interface: 3, usage_page: 0xff43, usage: 0x0202 } }
+    model: Logitech device
+    type: other
+    match: { hid: { vid: 0x046d, usage_page: 0xff00, usage: 1, max_bytes_per_sec: 2000, event_report_ids: [0x10, 0x11] } }
+  - vendor: Logitech
+    model: Logitech device
+    type: other
+    match: { hid: { vid: 0x046d, usage_page: 0xff43, usage: 0x0202, max_bytes_per_sec: 2000, event_report_ids: [0x10, 0x11] } }
+  - vendor: Logitech
+    model: Logitech device
+    type: other
+    match: { hid: { vid: 0x046d, usage_page: 0xff43, usage: 0x0602, max_bytes_per_sec: 2000, event_report_ids: [0x10, 0x11] } }
+  - vendor: Logitech
+    model: Logitech device
+    type: other
+    match: { hid: { vid: 0x046d, usage_page: 0xff43, usage: 0x1a02, max_bytes_per_sec: 2000, event_report_ids: [0x10, 0x11] } }
 transports:
   hid:
     report_size: 0
-    # Bounds a missed/slow HID++ reply's stall on the synchronous dispatch worker
-    # (~2x this) so it can't back up queued RGB frames and button-input handling.
+    # One read window of a HID++ request; docs/protocol.md lists the request
+    # budgets counted in these windows.
     timeout_ms: 250
     companion: { usage_page: 0xff00, usage: 2 }
     udev_vendor_wide: true

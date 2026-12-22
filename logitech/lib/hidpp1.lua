@@ -17,7 +17,7 @@ return function(api)
   local function write(dev, devnum, reg, args, checked)
     args = args or ""
     local sub = 0x80 | ((reg >> 8) & 0x02)
-    api.send(dev, api.packet(devnum, sub, reg & 0xff, args, false))
+    api.send(dev, api.packet(devnum, sub, reg & 0xff, args, sub == 0x82))
     if checked then return api.dispatch(dev, devnum, sub, reg & 0xff) end
   end
 
@@ -50,7 +50,7 @@ return function(api)
           id = serial and ("logitech-" .. serial)
             or string.format("logitech_%04x_%d", wpid, slot),
           name = branded(paired_codename(dev, slot)), device_type = device_type(pair:byte(8)),
-          extra = { wpid = wpid },
+          extra = { wpid = wpid, kind = pair:byte(8) },
         }
       end
     end

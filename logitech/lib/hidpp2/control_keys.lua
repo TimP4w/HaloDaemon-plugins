@@ -31,4 +31,14 @@ local keys = {
 }
 for i = 0, 25 do keys[0x0122 + i] = string.char(string.byte("a") + i) end
 
-return { keys = keys, iso = { [0x0169] = "backslash", [0x016a] = "iso_extra" } }
+-- Per-key LED ids above the HID usage range: 155-158 media keys, 180 on G1 onwards.
+local FIRST_GKEY_LED, LAST_GKEY_LED = 180, 195
+local vendor_leds = { [155] = 0x00e5, [156] = 0x00e7, [157] = 0x00e6, [158] = 0x00e4 }
+for n = 1, 9 do vendor_leds[FIRST_GKEY_LED + n - 1] = 0x018e + n end
+
+local function gkey_led(led_id)
+  if led_id and led_id >= FIRST_GKEY_LED and led_id <= LAST_GKEY_LED then return led_id - FIRST_GKEY_LED + 1 end
+end
+
+return { keys = keys, iso = { [0x0169] = "backslash", [0x016a] = "iso_extra" }, vendor_leds = vendor_leds,
+  gkey_led = gkey_led }

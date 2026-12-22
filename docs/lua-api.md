@@ -90,6 +90,8 @@ Every device callback receives `dev` first.
 | `dev.transport` | Transport userdata documented below. |
 | `dev.match.transport` | Transport kind: `hid`, `usb`, `smbus`, `hwmon`, `command`, `amd_smn`, `lpcio`, `tcp`, or `http`. |
 | `dev.match.vid`, `.pid` | Matched USB IDs when available. |
+| `dev.match.usage_page`, `.usage` | HID collection usage of the opened node (API 1.1). `nil` when the OS reports none. |
+| `dev.match.vendor_wide` | `true` when the node was matched by a device entry without `pid`/`pids` (API 1.1), `false` otherwise. |
 | `dev.match.bus`, `.addr` | SMBus bus kind and matched address when available. |
 | `dev.match.index` | Remote controller index for an integration child. |
 | `dev.match.key` | Optional stable route key for a dynamic child. |
@@ -112,13 +114,25 @@ has a 5-second timeout and requires an `smbus` device match.
 ### `initialize(dev) -> boolean | table | nil`
 
 Called after the transport opens. Return `false` or `{ ok = false }` to reject
-the device. Return `true`, `nil`, or a table to accept it. A table can report
+the device; HaloDaemon opens the node again on later scans, so a device that is
+temporarily unreachable is picked up once it answers. Return
+`{ ok = false, retry = false }` (API 1.1) when the node is not one this plugin
+drives: HaloDaemon does not open that HID node for this plugin again until it is
+unplugged, the plugin reloads or is re-enabled, or the user runs a full rescan;
+the node goes to the next plugin that matches it. Reserve this for
+`dev.match.vendor_wide` matches: an entry naming the product ID claims the node.
+
+Return `true`, `nil`, or a table to accept it. A table can report
 model-specific information:
 
 ```lua
 return {
   ok = true,
   model = "Firmware " .. version,
+  -- Optional (API 1.1). Overrides the manifest `type` of the matched device
+  -- entry, using the same values (`mouse`, `keyboard`, `headset`, ...). An
+  -- unknown value is logged and the manifest type is kept.
+  device_type = "mouse",
   -- Optional device-specific subset of plugin.yaml's advertised union.
   -- Undeclared names are ignored and reported as manifest mismatches.
   capabilities = { "lighting", "controls" },
@@ -200,7 +214,11 @@ sinks if the worker exits unexpectedly.
 Optional callback for transport events. HID events contain
 `event.transport == "hid"`, `event.endpoint` (`primary` or `companion`), and the
 raw `event.report` string. Return `{ button_events = { pressed = {...}, released = {...} } }`
-to forward transitions to the host input engine. A dynamic root may define
+to forward transitions to the host input engine. `clicked = {...}` (API 1.1) lists
+buttons that were pressed and released again, such as wheel notches or gestures
+reported as buttons; each entry runs its action pressed then released, in order
+and after the `pressed`/`released` transitions, so a button listed twice runs
+twice. A dynamic root may define
 `event_source(event) -> index | 0 | false`: a positive index dispatches to that
 child, `0` or `nil` dispatches to the root, and `false` discards the report.
 
@@ -227,7 +245,7 @@ host values and are commonly zero-based.
 | Battery | `get_batteries(dev) -> batteries` |
 | Connection | `connection_status(dev) -> status | nil` |
 | Equalizer | `get_equalizer(dev) -> equalizer`; `set_eq_preset(dev, preset)`; `set_eq_bands(dev, values)` |
-| Pairing | `start_pairing(dev, timeout_secs)`; `stop_pairing(dev)`; `unpair(dev, slot)`; `pairing_status(dev) -> status` |
+| Pairing | `start_pairing(dev, timeout_secs)`; `stop_pairing(dev)`; `unpair(dev, slot)`; `pairing_status(dev) -> status`; `pair_candidate(dev, candidate_id)` (API 1.1), required when `pairing_status` lists `candidates` |
 | Onboard profiles | `switch_profile(dev, slot)`; `restore_profile(dev, slot)`; `set_profile_enabled(dev, slot, enabled)`; `onboard_profiles_status(dev) -> status` |
 | Key remap | `set_button_mapping(dev, mapping)`; `reset_button_mapping(dev, cid)`; `reset_all_button_mappings(dev)`; optional `key_remap_host_mode(dev) -> bool`; optional `key_remap_layer(dev, active)` (the global layer shift engaged or released; suppress native output for shifted mappings only while `active`) |
 
@@ -246,7 +264,7 @@ Common returned record shapes:
 -- Boolean (label/category/read_only come from the manifest)
 { key = "anc", value = true }
 
--- Battery
+-- Battery; status is "charging", "discharging", "full" (API 1.1), or "unknown"
 { key = "headset", label = "Headset", level = 87, status = "discharging" }
 
 -- Connection
@@ -275,13 +293,34 @@ The richer status return values have these shapes:
 
 -- Pairing
 {
-  state = "idle", -- idle, listening, paired, error
+  -- idle, listening, discovering, passkey, paired, error
+  state = "idle",
   error = nil,
   max_slots = 2,
   slots = {
     { slot = 1, device_id = "receiver-slot-1", name = "Mouse", connected = true },
   },
+  -- API 1.1, optional: devices found while discovering. `kind` uses the
+  -- manifest device `type` values and defaults to "other".
+  candidates = {
+    { id = "c1", name = "MX Keys S", kind = "keyboard" },
+  },
+  -- API 1.1, optional: what the user must enter while state = "passkey".
+  passkey = { digits = "123456" },             -- type on the keyboard, then Enter
+  -- passkey = { clicks = { "left", "right" } } -- click in order, then both buttons
 }
+```
+
+`listening` is a receiver that pairs whichever device announces itself while
+its window is open; the GUI shows a countdown. A receiver that discovers devices
+first reports `discovering` with `candidates`; the GUI lists them and calls
+`pair_candidate(dev, id)` with the chosen `id`. While `state` is `passkey`, the
+GUI shows `passkey.digits` or the `passkey.clicks` sequence followed by "press
+both buttons together". `stop_pairing` cancels any of these states. Report
+`state_changed = true` from `event` when the status changes so the GUI
+refreshes.
+
+```lua
 
 -- Onboard profiles (slot indexes are 1-based; active_slot 0 means host mode)
 {
@@ -412,7 +451,7 @@ Byte inputs accept a Lua string or `halod.buffer`. Reads return Lua strings.
 | `dev.transport:write(data)` | Write bytes. |
 | `:read(size)` | Read bytes. |
 | `:read_nonblocking(size)` | Read without waiting. |
-| `:read_any(size)` | Read from either HID collection. |
+| `:read_any(size)` | Read from either HID collection; `size` is the report buffer size (64-byte reports are fine). |
 | `:defer_event(data)` | Put a report back into the HID event path. |
 | `:write_then_read(data, size)` | Write, then read a reply. |
 | `:feature_exchange(data, size)` | HID feature-report exchange (send then get). |
@@ -428,6 +467,11 @@ Byte inputs accept a Lua string or `halod.buffer`. Reads return Lua strings.
 
 Companion methods work only when `transports.hid.companion` is declared and the
 collection opens successfully.
+
+When the matched device entry declares `event_report_ids`, reads and `event()`
+see only input reports whose first byte is listed; a read that meets only other
+reports returns as if it timed out, and `get_input_report` fails for an
+unlisted ID.
 
 A HID write first discards input reports that arrived before it (the OS keeps a
 small per-handle ring and drops new reports once it is full), so read a request's
@@ -785,7 +829,7 @@ halod plugin-test .\openrgb
 
 | Harness API | Meaning |
 |---|---|
-| `h:open({ reads = {...}, pid = ..., companion = ..., write_error = ..., refused_report_ids = {...} })` | Open the first declared HID, USB, or TCP device with recording transports; `write_error` makes stream writes fail with that message, and `refused_report_ids` fails only writes whose first byte is one of those report ids, as the OS does for a report the descriptor does not declare. |
+| `h:open({ reads = {...}, vid = ..., pid = ..., usage_page = ..., usage = ..., interface = ..., serial = ..., vendor_wide = ..., event_report_ids = {...}, companion = ..., write_error = ..., refused_report_ids = {...} })` | Open a HID or USB device with recording transports, built from the `devices:` entry the daemon would pick for that identity: an entry naming the `pid` wins over a vendor-wide one, otherwise declaration order. `vid` and `pid` default to the first entry's; an omitted `usage_page`, `usage`, `interface`, or USB `serial` matches any entry. An identity no entry matches fails the open. A package whose first entry is an SMBus or command device opens that entry. `dev.match` and the report filter come from the matched entry; explicit `usage_page`/`usage`/`vendor_wide` set `dev.match` and `event_report_ids` replaces the filter. The filter drops scripted reads and queued events with an unlisted report id; an empty scripted read always reaches the plugin as a timeout, and a read that meets only dropped reports returns empty once. `write_error` makes stream writes fail with that message, and `refused_report_ids` fails only writes whose first byte is one of those report ids, as the OS does for a report the descriptor does not declare. |
 | `h:open_integration({ reads = {...} })` | Open an integration root over mock TCP. |
 | `h:open_integration({ hwmon = {...} })` | Open an hwmon integration over fixture chips. |
 | `h:assert(condition, message)` | Record an assertion. |
@@ -798,6 +842,8 @@ halod plugin-test .\openrgb
 | `dev:set_cooling_duty(channel, duty)` | Exercise a cooling duty write. |
 | `dev:lcd_stream_frame(bytes, width, height, rotation, raw, brightness)` | Run an LCD frame callback. |
 | `dev:get_batteries()` | Run the declared battery capability and return its readings. |
+| `dev:start_pairing(timeout)`, `dev:stop_pairing()`, `dev:pair_candidate(id)` | Drive the pairing callbacks through the host capability. |
+| `dev:pairing_status()` | Return the current pairing status table. |
 | `dev:set_range(key, value)` | Exercise a runtime range-control write. |
 | `dev:set_choice(key, value)` | Exercise a choice control. |
 | `dev:set_dpi_steps(steps)` | Replace host or onboard DPI stages through the capability. |
